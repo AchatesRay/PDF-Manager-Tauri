@@ -167,6 +167,21 @@ fn collect_bookmarks_dfs(
     }
 }
 
+/// 根据逐页原生文本可用数判定 PDF 类型（纯函数，便于单测与索引管线复用）。
+///
+/// - 无页面或全部不可用 → 扫描型；
+/// - 可用页 ≥ 50% → 文字型；
+/// - 部分可用 → 混合型（例如文字正文中插入扫描证书/附件）。
+pub fn classify_pdf_type(usable_pages: usize, total_pages: usize) -> PdfType {
+    if total_pages == 0 || usable_pages == 0 {
+        PdfType::Scanned
+    } else if usable_pages * 2 >= total_pages {
+        PdfType::Text
+    } else {
+        PdfType::Mixed
+    }
+}
+
 impl PdfService {
     pub fn new() -> Result<Self, PdfError> {
         info!("初始化PDF服务");
@@ -234,25 +249,35 @@ impl PdfService {
         Ok(count)
     }
 
-    /// 检测 PDF 类型
+    /// 检测 PDF 类型（2026-12-30 改用 pdfium 逐页原生文本体检）。
+    ///
+    /// 旧实现调用 `pdf-extract` 整本提取文本：部分合同字体 CMap 会触发第三方库
+    /// `assert!` 被 catch_unwind 捕获后回退为「扫描型」，造成 13 个实际带文字层的
+    /// PDF 被误判为 scanned。改为走唯一 pdfium worker 的 `analyze_document`，
+    /// 逐页 `NativeTextMetrics.usable` 统计可用页占比：
+    /// - 可用页 ≥ 50% → text；
+    /// - 可用页 > 0 但 < 50% → mixed；
+    /// - 全部不可用（或分析失败）→ scanned。
     pub fn detect_type(&self, pdf_path: &Path) -> Result<PdfType, PdfError> {
-        debug!("检测PDF类型: {:?}", pdf_path);
+        debug!("检测PDF类型(pdfium): {:?}", pdf_path);
 
-        match self.extract_text(pdf_path) {
-            Ok(text) => {
-                let char_count = text.trim().len();
-                debug!("提取文本字符数: {}", char_count);
-
-                if char_count > 100 {
-                    info!("PDF类型: 文字型 ({}字符) - {:?}", char_count, pdf_path);
-                    Ok(PdfType::Text)
+        match self.analyze_document(pdf_path, false) {
+            Ok(analysis) => {
+                let total = if analysis.page_count > 0 {
+                    analysis.page_count as usize
                 } else {
-                    info!("PDF类型: 扫描型 ({}字符) - {:?}", char_count, pdf_path);
-                    Ok(PdfType::Scanned)
-                }
+                    analysis.pages.len()
+                };
+                let usable = analysis.pages.iter().filter(|p| p.metrics.usable).count();
+                let pdf_type = classify_pdf_type(usable, total);
+                info!(
+                    "PDF类型: {:?} (原生可用页 {}/{}) - {:?}",
+                    pdf_type, usable, total, pdf_path
+                );
+                Ok(pdf_type)
             }
             Err(e) => {
-                warn!("提取文本失败，假定为扫描型: {:?}, 错误: {}", pdf_path, e);
+                warn!("文档分析失败，假定为扫描型: {:?}, 错误: {}", pdf_path, e);
                 Ok(PdfType::Scanned)
             }
         }
@@ -960,6 +985,16 @@ mod tests {
         let service = PdfService::new().unwrap();
         let result = service.page_count(Path::new("/nonexistent/path/file.pdf"));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_classify_pdf_type_thresholds() {
+        assert_eq!(classify_pdf_type(0, 0), PdfType::Scanned);
+        assert_eq!(classify_pdf_type(0, 10), PdfType::Scanned);
+        assert_eq!(classify_pdf_type(1, 10), PdfType::Mixed);
+        assert_eq!(classify_pdf_type(4, 10), PdfType::Mixed);
+        assert_eq!(classify_pdf_type(5, 10), PdfType::Text);
+        assert_eq!(classify_pdf_type(10, 10), PdfType::Text);
     }
 
     #[test]

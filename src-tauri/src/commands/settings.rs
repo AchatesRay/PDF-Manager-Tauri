@@ -1,12 +1,14 @@
-use crate::db::{Db, get_setting, set_setting, SETTING_DATA_DIR, SETTING_DATA_DIR_MIGRATE_FROM, SETTING_PDF_READER, SETTING_OCR_MAX_IMAGE_DIMENSION, SETTING_OCR_PREPROCESS_MODE, default_data_dir};
+use crate::db::{Db, checkpoint_wal, get_setting, set_setting, SETTING_DATA_DIR, SETTING_DATA_DIR_MIGRATE_FROM, SETTING_PDF_READER, SETTING_OCR_MAX_IMAGE_DIMENSION, SETTING_OCR_PREPROCESS_MODE, default_data_dir};
 use crate::services::ocr_service::PreprocessMode;
 use tauri::State;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tracing::{debug, error, info, warn};
 
-/// 默认最大图像尺寸（降低以减少内存占用）
-pub const DEFAULT_OCR_MAX_IMAGE_DIMENSION: u32 = 1000;
+/// 默认最大图像尺寸。
+/// 原值 1000 会把 A4 页面压到约 707×1000，小字/证书/表格严重漏识；
+/// 提高到 2000 后结合「先分块再缩放」保留原始细节，内存峰值仍受分块与低内存降级保护。
+pub const DEFAULT_OCR_MAX_IMAGE_DIMENSION: u32 = 2000;
 /// 最小允许值
 pub const MIN_OCR_MAX_IMAGE_DIMENSION: u32 = 500;
 /// 最大允许值
@@ -629,9 +631,10 @@ pub fn set_data_dir(db: State<'_, Db>, app_handle: tauri::AppHandle, path: Strin
     {
         let conn = db.lock().map_err(|e| format!("数据库锁定失败: {}", e))?;
         // checkpoint 把 WAL 内容并入主库；TRUNCATE 清空 WAL，保证复制的 db 文件自洽
-        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
-            Ok(_) => debug!("WAL checkpoint 完成"),
-            Err(e) => warn!("WAL checkpoint 失败（继续按现有文件复制）: {}", e),
+        match checkpoint_wal(&conn) {
+            Ok(true) => debug!("WAL checkpoint 完成"),
+            Ok(false) => warn!("WAL checkpoint 未完全截断（继续按现有文件复制）"),
+            Err(e) => warn!("{}（继续按现有文件复制）", e),
         }
         for name in MIGRATE_DB_FILES {
             let from = source_dir.join(name);

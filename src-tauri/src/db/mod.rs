@@ -64,23 +64,9 @@ pub fn init_database(app_handle: &tauri::AppHandle) -> Result<Connection, Box<dy
     }
     let _ = conn.pragma_update(None, "synchronous", "NORMAL");
 
-    match conn.execute_batch(SCHEMA) {
-        Ok(_) => debug!("数据库Schema创建成功"),
-        Err(e) => {
-            error!("执行Schema失败: {}", e);
-            return Err(Box::new(e));
-        }
-    }
-
-    // 运行迁移
-    for (i, migration) in MIGRATIONS.iter().enumerate() {
-        match conn.execute(migration, []) {
-            Ok(_) => debug!("迁移 {} 执行成功", i + 1),
-            Err(e) => {
-                // 迁移可能已经执行过，忽略错误
-                warn!("迁移 {} 执行跳过 (可能已存在): {}", i + 1, e);
-            }
-        }
+    if let Err(e) = run_schema_and_migrations(&conn) {
+        error!("{}", e);
+        return Err(Box::new(std::io::Error::new(std::io::ErrorKind::Other, e)));
     }
 
     info!("数据库初始化完成: {:?}", db_path);
@@ -91,6 +77,52 @@ pub fn init_database(app_handle: &tauri::AppHandle) -> Result<Connection, Box<dy
         conn.query_row("SELECT COUNT(*) FROM folders", [], |r| r.get::<_, i64>(0)).unwrap_or(-1),
     );
     Ok(conn)
+}
+
+/// 执行建表 Schema 与增量迁移（init_database 与升级回归测试共用）。
+///
+/// 顺序约束：依赖 v7 新列的索引必须在 `MIGRATIONS` 末尾创建，不能写进 `SCHEMA`；
+/// 否则旧库执行 `SCHEMA` 时会因缺列直接报错，导致应用启动失败。
+/// 迁移逐条容错（重复列/索引已存在属正常），但 Schema 本身失败必须向上返回。
+pub(crate) fn run_schema_and_migrations(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(SCHEMA)
+        .map_err(|e| format!("执行Schema失败: {}", e))?;
+    debug!("数据库Schema创建成功");
+
+    for (i, migration) in MIGRATIONS.iter().enumerate() {
+        match conn.execute(migration, []) {
+            Ok(_) => debug!("迁移 {} 执行成功", i + 1),
+            Err(e) => {
+                // 迁移可能已经执行过（重复列/已存在的唯一索引等），忽略错误
+                warn!("迁移 {} 执行跳过 (可能已存在): {}", i + 1, e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 将 WAL 内容合并进主库并截断 WAL 文件（应用退出/备份前调用）。
+///
+/// SQLite 在 WAL 模式下，最近提交可能只存在于 `pdf-manager.db-wal`；
+/// 单拷主库会丢数据。`TRUNCATE` 在全部合并完成后把 WAL 清空。
+/// 返回 `Ok(true)` 表示 busy=0、checkpoint 完全完成；`Ok(false)` 表示有读者/写者占用，
+/// 已尽量合并但未完全截断（只记录告警，不阻断退出）。
+pub fn checkpoint_wal(conn: &Connection) -> Result<bool, String> {
+    let (busy, log, checkpointed): (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| format!("WAL checkpoint 失败: {}", e))?;
+    if busy != 0 {
+        warn!(
+            "WAL checkpoint 未完全完成: busy={}, log={}, checkpointed={}",
+            busy, log, checkpointed
+        );
+        Ok(false)
+    } else {
+        debug!("WAL checkpoint 完成: log={}, checkpointed={}", log, checkpointed);
+        Ok(true)
+    }
 }
 
 /// 检查是否有自定义数据目录配置

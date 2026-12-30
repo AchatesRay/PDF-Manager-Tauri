@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS pdf_pages (
     ocr_status TEXT CHECK(ocr_status IN ('pending', 'done', 'error')) DEFAULT 'pending',
     -- 本次识别中因置信度不足未收录的行数（0 = 没有丢弃；老数据为 NULL 视作未知）
     ocr_low_conf INTEGER DEFAULT 0,
+    -- OCR 区域坐标 JSON（0~1 归一化；原生文本页为 NULL）
+    ocr_regions TEXT,
     thumbnail_path TEXT,
     -- 文本来源：none / native / ocr
     text_source TEXT DEFAULT 'none',
@@ -141,9 +143,7 @@ CREATE TABLE IF NOT EXISTS analysis_job_pages (
 -- 索引
 CREATE INDEX IF NOT EXISTS idx_pdfs_folder ON pdfs(folder_id);
 CREATE INDEX IF NOT EXISTS idx_pdfs_status ON pdfs(status);
-CREATE INDEX IF NOT EXISTS idx_pdfs_index_state ON pdfs(index_state);
 CREATE INDEX IF NOT EXISTS idx_pages_pdf ON pdf_pages(pdf_id);
-CREATE INDEX IF NOT EXISTS idx_pages_coverage ON pdf_pages(coverage_state);
 CREATE INDEX IF NOT EXISTS idx_doc_nodes_pdf ON doc_nodes(pdf_id);
 CREATE INDEX IF NOT EXISTS idx_doc_chunks_pdf ON doc_chunks(pdf_id);
 CREATE INDEX IF NOT EXISTS idx_doc_chunks_type ON doc_chunks(chunk_type);
@@ -178,4 +178,45 @@ pub const MIGRATIONS: &[&str] = &[
     "ALTER TABLE pdf_pages ADD COLUMN content_hash TEXT",
     "ALTER TABLE pdf_pages ADD COLUMN pipeline_version INTEGER DEFAULT 0",
     "ALTER TABLE pdf_pages ADD COLUMN printed_page INTEGER",
+    // ===== schema v7 旧数据回填（仅改写仍是旧默认值的行，幂等）=====
+    // 旧版全量 OCR 完成页：ocr_status='done' 表示已 OCR 过；text_source/coverage_state 回填为 ocr。
+    // 注意：空文本页（空白/仅印章）同样已执行过 OCR，保留为 ocr 覆盖度；可搜索页统计仍会排除空文本。
+    "UPDATE pdf_pages
+     SET text_source = 'ocr', coverage_state = 'ocr'
+     WHERE ocr_status = 'done'
+       AND COALESCE(coverage_state, 'unindexed') = 'unindexed'
+       AND COALESCE(text_source, 'none') = 'none'",
+    // 旧版 PDF 索引状态：把此前默认的 not_started 按页状态回填，避免覆盖度/关键页地图显示 0%。
+    // 全部页 done → full_ready；仅部分 done → partial_error；无 done 页保持 not_started。
+    "UPDATE pdfs
+     SET indexed_pages = (
+             SELECT COUNT(*) FROM pdf_pages pp
+             WHERE pp.pdf_id = pdfs.id
+               AND pp.ocr_status = 'done'
+               AND pp.ocr_text IS NOT NULL AND TRIM(pp.ocr_text) <> ''
+         ),
+         index_state = CASE
+             WHEN page_count > 0 AND (
+                 SELECT COUNT(*) FROM pdf_pages pp
+                 WHERE pp.pdf_id = pdfs.id AND pp.ocr_status = 'done'
+             ) >= page_count THEN 'full_ready'
+             ELSE 'partial_error'
+         END,
+         status = CASE
+             WHEN page_count > 0 AND (
+                 SELECT COUNT(*) FROM pdf_pages pp
+                 WHERE pp.pdf_id = pdfs.id AND pp.ocr_status = 'done'
+             ) >= page_count THEN 'done'
+             ELSE status
+         END,
+         updated_at = datetime('now')
+     WHERE COALESCE(index_state, 'not_started') = 'not_started'
+       AND EXISTS (
+           SELECT 1 FROM pdf_pages pp
+           WHERE pp.pdf_id = pdfs.id AND pp.ocr_status = 'done'
+       )",
+    // ===== schema v7 索引：必须放在全部 ALTER TABLE 之后 =====
+    // 旧库在 SCHEMA 阶段还没有 index_state / coverage_state 列，提前建索引会导致启动失败。
+    "CREATE INDEX IF NOT EXISTS idx_pdfs_index_state ON pdfs(index_state)",
+    "CREATE INDEX IF NOT EXISTS idx_pages_coverage ON pdf_pages(coverage_state)",
 ];

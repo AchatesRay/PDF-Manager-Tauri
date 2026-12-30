@@ -1,8 +1,10 @@
 use crate::db::{Db, get_setting, SETTING_OCR_MAX_IMAGE_DIMENSION, SETTING_OCR_PREPROCESS_MODE};
 use crate::services::chunk_service::content_hash;
-use crate::services::memory_monitor::{can_start_task, estimate_task_memory, get_system_memory_info, MemoryInfo};
+use crate::services::memory_monitor::{can_start_task, estimate_task_memory, get_system_memory_info, is_low_memory, MemoryInfo};
 use crate::services::model_manager::{DownloadGuide, ModelManager, ModelType};
-use crate::services::ocr_service::{OcrService, PreprocessMode};
+use crate::services::ocr_service::{
+    high_res_retry_dimension, ocr_text_score, OcrService, PreprocessMode,
+};
 use crate::services::pdf_service::PdfService;
 use crate::services::search_service::{PageIndexEntry, SearchService};
 use crate::services::task_queue::{QueueStatus, TaskQueue};
@@ -1069,17 +1071,65 @@ fn process_page(
     debug!("PDF页面渲染成功: page={}, size={}x{}", page_num, image.width(), image.height());
 
     // OCR 识别（文本 + 归一化区域坐标 + 低置信丢弃行数）
-    let outcome = {
+    // 可疑页兜底：低文本 + 页面有墨迹 → 方向探测（90/180/270）+ 高分辨率重识别
+    let (mut outcome, rotation, needs_high_res) = {
         let mut ocr_svc = ocr_service.lock().map_err(|e| {
             error!("获取OCR服务锁失败: {}", e);
             format!("OCR服务锁定失败: {}", e)
         })?;
-        ocr_svc.recognize_with_regions(&image, max_image_dimension)
+        ocr_svc
+            .recognize_with_orientation_probe(&image, max_image_dimension)
             .map_err(|e| {
                 error!("OCR识别失败: page={}, 错误: {}", page_num, e);
                 format!("OCR识别失败: {}", e)
             })?
     };
+
+    if needs_high_res && !is_low_memory() {
+        let high_dim = high_res_retry_dimension(max_image_dimension);
+        if high_dim > max_image_dimension {
+            const HIGH_RES_RENDER_ERROR: &str = "高分辨率渲染失败";
+            let high_render = {
+                let pdf_svc = pdf_service.lock().map_err(|e| {
+                    error!("获取PDF服务锁失败: {}", e);
+                    format!("PDF服务锁定失败: {}", e)
+                })?;
+                pdf_svc.render_page_with_limit(
+                    std::path::Path::new(storage_path),
+                    page_num as u32,
+                    high_dim,
+                )
+            };
+            match high_render {
+                Ok(high_image) => {
+                    let retry = {
+                        let mut ocr_svc = ocr_service.lock().map_err(|e| {
+                            error!("获取OCR服务锁失败: {}", e);
+                            format!("OCR服务锁定失败: {}", e)
+                        })?;
+                        ocr_svc.recognize_at_rotation(&high_image, high_dim, rotation)
+                    };
+                    match retry {
+                        Ok(high_outcome) => {
+                            let before = ocr_text_score(&outcome.text);
+                            let after = ocr_text_score(&high_outcome.text);
+                            if after > before {
+                                info!(
+                                    "可疑页高分辨率重识别生效: page={}, {} -> {}px, rotation={}°, 有效字符 {} -> {}",
+                                    page_num, max_image_dimension, high_dim, rotation, before, after
+                                );
+                                outcome = high_outcome;
+                            } else {
+                                debug!("可疑页高分辨率重识别未提升: page={}, 有效字符 {} -> {}", page_num, before, after);
+                            }
+                        }
+                        Err(e) => warn!("可疑页高分辨率重识别失败，保留原结果: page={}, {}", page_num, e),
+                    }
+                }
+                Err(e) => warn!("{}，保留原结果: page={}, {}", HIGH_RES_RENDER_ERROR, page_num, e),
+            }
+        }
+    }
     let (text, regions, low_conf_dropped) =
         (outcome.text, outcome.regions, outcome.low_conf_dropped);
 

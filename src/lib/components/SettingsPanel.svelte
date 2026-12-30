@@ -154,14 +154,14 @@
   <div class="settings-title">OCR 设置</div>
   <div class="settings-item">
     <label>最大图像尺寸 (像素)</label>
-    <div class="settings-hint">控制 OCR 处理时的图像大小，较小值可减少内存占用。范围: 500-2000</div>
+    <div class="settings-hint">控制 OCR 处理时的图像大小，默认 2000（先分块再缩放，较小值可减少内存占用）。范围: 500-2000</div>
     <div class="settings-row">
       <input
         type="number"
         min="500"
         max="2000"
         bind:value={ocrDimensionInput}
-        placeholder="1000"
+        placeholder="2000"
       />
       <button on:click={saveOcrDimension}>保存</button>
     </div>

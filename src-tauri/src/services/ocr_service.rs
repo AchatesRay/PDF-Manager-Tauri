@@ -1,4 +1,5 @@
 use crate::services::model_manager::{ModelManager, ModelType};
+use crate::services::page_selector::VisualSignal;
 use crate::services::text_postprocess::{detect_text_language, optimize_by_language};
 use image::{DynamicImage, GenericImageView, imageops};
 use oar_ocr::prelude::*;
@@ -48,6 +49,108 @@ const MIN_CONFIDENCE: f32 = 0.35;
 
 /// 分块重叠比例 - 优化：避免文字被分块边界截断
 const OVERLAP_RATIO: f32 = 0.25;
+
+/// 可疑页兜底：非空白字符数低于该值视为「文本产量接近 0」。
+pub const SUSPECT_TEXT_CHARS: usize = 24;
+
+/// 可疑页兜底：320px 宽缩略图的深色像素占比达到该值视为「页面有墨迹内容」。
+/// 实测标定（与应用视觉体检同口径，亮度 < 95 记墨迹）：
+/// 纯空白页 0.0000、仅红章页 0.0000；证书/侧转/彩色封面/密集页 0.0004~0.0065。
+/// 真实旧库 97 个空文本页中仅 8 页达到 0.00025（含证书 id=172 p662、侧转 id=193 p30，
+/// 其余 6 页为 id=129 的异常暗块），不会把空白页批量拖进多轮重识别。
+pub const SUSPECT_MIN_INK_RATIO: f32 = 0.00025;
+
+/// 可疑页高分辨率重试的最低目标尺寸（当前渲染尺寸的 2 倍，封顶 3000）。
+const HIGH_RES_RETRY_MIN: u32 = 2400;
+const HIGH_RES_RETRY_MAX: u32 = 3000;
+
+/// OCR 有效文本评分：非空白字符数（用于在方向/分辨率候选中择优）。
+pub fn ocr_text_score(text: &str) -> usize {
+    text.chars().filter(|c| !c.is_whitespace()).count()
+}
+
+/// 把页面缩到 320px 宽后统计墨迹/红章像素占比。
+///
+/// 与 `PdfService::measure_page_visual` 保持一致的口径：
+/// 红色优先计数；其余按亮度 < 95 记墨迹。纯白/浅色纸面与只有红章的页 ink=0，
+/// 因此不会把空白页或仅印章页误判成「有内容却漏识」。
+pub fn measure_page_visual(image: &DynamicImage) -> VisualSignal {
+    let (w, h) = image.dimensions();
+    if w == 0 || h == 0 {
+        return VisualSignal::default();
+    }
+    let tw = 320u32.min(w).max(1);
+    let th = ((h as f64 * tw as f64 / w as f64).round() as u32).max(1);
+    let thumb = image.resize_exact(tw, th, imageops::FilterType::Triangle).to_rgb8();
+    let total = (tw as usize * th as usize).max(1) as f32;
+    let mut ink = 0usize;
+    let mut red = 0usize;
+    for px in thumb.pixels() {
+        let r = px[0] as f32;
+        let g = px[1] as f32;
+        let b = px[2] as f32;
+        let red_a = r > 140.0 && r > g * 1.35 && r > b * 1.35;
+        let red_b = b > 140.0 && b > g * 1.35 && b > r * 1.35;
+        if red_a || red_b {
+            red += 1;
+            continue;
+        }
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        if lum < 95.0 {
+            ink += 1;
+        }
+    }
+    VisualSignal {
+        red_ratio: red as f32 / total,
+        ink_ratio: ink as f32 / total,
+    }
+}
+
+/// 是否属于「有图像内容但文本产量接近 0」的可疑页（需要方向检测/高分辨率重识别）。
+pub fn is_suspect_page(text: &str, visual: VisualSignal) -> bool {
+    ocr_text_score(text) < SUSPECT_TEXT_CHARS && visual.ink_ratio >= SUSPECT_MIN_INK_RATIO
+}
+
+/// 顺时针旋转图片；仅支持 0/90/180/270，其余按原图返回。
+pub fn rotate_image_cw(image: &DynamicImage, degrees: u32) -> DynamicImage {
+    match degrees % 360 {
+        90 => image.rotate90(),
+        180 => image.rotate180(),
+        270 => image.rotate270(),
+        _ => image.clone(),
+    }
+}
+
+/// 将「顺时针旋转 deg 后的图」上的归一化区域坐标反变换回原页面方向。
+///
+/// 推导（旋转后坐标 x'/y' 为归一化值）：
+/// - 90°： (x', y') = (1 - y, x)  → x = y', y = 1 - x'
+/// - 180°：(x', y') = (1 - x, 1 - y) → x = 1 - x', y = 1 - y'
+/// - 270°：(x', y') = (y, 1 - x) → x = 1 - y', y = x'
+pub fn remap_regions_after_rotation(regions: &mut [RegionBox], degrees: u32) {
+    let deg = degrees % 360;
+    for r in regions.iter_mut() {
+        let (x0, y0, x1, y1) = (r.x0, r.y0, r.x1, r.y1);
+        let (nx0, ny0, nx1, ny1) = match deg {
+            90 => (y0, 1.0 - x1, y1, 1.0 - x0),
+            180 => (1.0 - x1, 1.0 - y1, 1.0 - x0, 1.0 - y0),
+            270 => (1.0 - y1, x0, 1.0 - y0, x1),
+            _ => (x0, y0, x1, y1),
+        };
+        r.x0 = nx0.clamp(0.0, 1.0);
+        r.y0 = ny0.clamp(0.0, 1.0);
+        r.x1 = nx1.clamp(0.0, 1.0);
+        r.y1 = ny1.clamp(0.0, 1.0);
+    }
+}
+
+/// 可疑页高分辨率重试的目标渲染尺寸（仅缩小/提升到 2400~3000）。
+pub fn high_res_retry_dimension(current_dim: u32) -> u32 {
+    current_dim
+        .saturating_mul(2)
+        .max(HIGH_RES_RETRY_MIN)
+        .min(HIGH_RES_RETRY_MAX)
+}
 
 /// 图像质量分析结果
 struct ImageQuality {
@@ -288,6 +391,25 @@ fn compute_tiles(sw: u32, sh: u32, tile_size: u32, overlap: u32) -> Vec<(u32, u3
         }
     }
     tiles
+}
+
+/// 对单个分块做尺寸封顶：只在长边超过 `max_dimension` 时缩小。
+///
+/// 返回 `(处理后的分块, 原分块像素 → 处理后像素的坐标比例)`。
+/// 关键：缩放发生在**分块之后**，不再先把整页压到 max_dimension 再分块
+/// （否则 1414×2000 + max_dimension=1000 会被压成 707×1000，永远只有 1 块）。
+fn fit_tile_to_max_dimension(tile: &DynamicImage, max_dimension: u32) -> (DynamicImage, f32) {
+    let (w, h) = tile.dimensions();
+    let limit = max_dimension.max(1);
+    if w <= limit && h <= limit {
+        return (tile.clone(), 1.0);
+    }
+    let scale = limit as f64 / w.max(h) as f64;
+    let nw = ((w as f64 * scale).round() as u32).max(1);
+    let nh = ((h as f64 * scale).round() as u32).max(1);
+    let resized = tile.resize_exact(nw, nh, imageops::FilterType::Lanczos3);
+    let coord_scale = w as f32 / nw as f32;
+    (resized, coord_scale)
 }
 
 /// 带整页坐标的识别区域（分块 OCR 结果合并用）
@@ -643,12 +765,19 @@ impl OcrService {
             return self.recognize_with_tiling(image, max_dimension);
         }
 
-        // 小图像：按配置应用预处理以提高识别正确率（T6：auto/off/on 三模式）
-        let preprocessed = apply_preprocess(image, self.preprocess_mode);
+        // 小图像同样遵守 max_dimension 上限（仅缩小，不放大；旧实现忽略该参数）
+        let (bounded, bound_scale) = fit_tile_to_max_dimension(image, max_dimension);
+        let (width, height) = bounded.dimensions();
+        if bound_scale > 1.0 {
+            debug!("小图按 max_dimension 缩小: {}x{} -> {}x{}", image.width(), image.height(), width, height);
+        }
+
+        // 按配置应用预处理以提高识别正确率（T6：auto/off/on 三模式）
+        let preprocessed = apply_preprocess(&bounded, self.preprocess_mode);
         debug!("图像预处理完成 (mode={})", self.preprocess_mode.as_str());
 
         // 小图像直接处理，带有内存不足重试
-        let mut current_tile_size = TILE_MAX_DIMENSION;
+        let mut current_tile_size = width.max(height).max(1);
         let mut retry_count = 0;
 
         loop {
@@ -747,13 +876,14 @@ impl OcrService {
 
     /// 分块处理大图像（返回文本 + 归一化区域坐标）
     ///
-    /// 相对旧实现的两处根因修复：
-    /// 1. 分块数量改用 `compute_tiles`（向上取整）——旧公式 floor 会把右/下侧
-    ///    不足一个 step 的条带整块丢掉（1414×2000 旧版只处理左上 1200×1200）
-    /// 2. 结果按整页坐标合并 + 重叠去重——补齐覆盖后相邻分块的重叠区会重复识别
-    ///
-    /// 坐标归一化除数 = **缩放后**整页尺寸 (sw, sh)（区域坐标即该坐标系），
-    /// 归一化比例与缩放无关（等比缩放），可直接用于任意渲染尺寸的预览。
+    /// 关键修复（2026-12-30）：**先分块、再缩放**。
+    /// - 旧实现先把整页缩到 max_dimension（默认 1000 → 约 707×1000），再按 1200 横带切，
+    ///   结果永远只有 1 块，等于整页低分辨率识别；
+    /// - 新实现在原始渲染尺寸上切全宽横带（保留 m14 的覆盖/重叠/去重口径），
+    ///   只对单个分块按 max_dimension 做上限缩放；1414×2000 在 max_dimension=1000 时
+    ///   会得到 2 块 1414×1200，再各自缩到 1000×849，细节明显多于 707×1000；
+    /// - 坐标仍为整页归一化坐标：origin = 分块在原图的左上角，
+    ///   coord_scale = 原分块像素 / 处理后分块像素。
     fn recognize_with_tiling(&mut self, image: &DynamicImage, max_dimension: u32)
         -> Result<OcrOutcome, OcrError>
     {
@@ -762,29 +892,17 @@ impl OcrService {
         })?;
 
         let (width, height) = image.dimensions();
-
-        // 先缩放到目标尺寸
-        let mut scaled = if width > max_dimension || height > max_dimension {
-            let scale = max_dimension as f64 / width.max(height) as f64;
-            let new_width = (width as f64 * scale) as u32;
-            let new_height = (height as f64 * scale) as u32;
-            info!("缩放图像: {}x{} -> {}x{}", width, height, new_width, new_height);
-            image.resize(new_width, new_height, imageops::FilterType::Lanczos3)
-        } else {
-            image.clone()
-        };
-
-        let (sw, sh) = scaled.dimensions();
-
-        // 分块重叠比例（避免文字被截断）- 使用常量 OVERLAP_RATIO = 0.25
         let tile_size = TILE_MAX_DIMENSION;
         let overlap = (tile_size as f32 * OVERLAP_RATIO) as u32;
-        let tiles = compute_tiles(sw, sh, tile_size, overlap);
+        // 先按原始尺寸计算分块，绝不先缩整页
+        let tiles = compute_tiles(width, height, tile_size, overlap);
 
-        info!("分块处理: {}x{} 图像分为 {} 块 (tile={}, 重叠 {}px)", sw, sh, tiles.len(), tile_size, overlap);
+        info!(
+            "分块处理(先分块再缩放): {}x{} 图像分为 {} 块 (tile={}, 重叠 {}px, max_dim={})",
+            width, height, tiles.len(), tile_size, overlap, max_dimension
+        );
 
         let mut regions: Vec<OcrRegion> = Vec::new();
-        let mut memory_retry_count = 0;
         // 各分块里因置信度过低被丢弃的行数（跨分块累加）
         let mut low_conf_dropped = 0usize;
 
@@ -792,85 +910,62 @@ impl OcrService {
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
-
             debug!("处理分块 #{}: ({},{}) - ({},{})", idx, x0, y0, x1, y1);
 
-            // 裁剪分块
-            let tile = scaled.crop(x0, y0, x1 - x0, y1 - y0);
+            // 裁剪原始分辨率分块；只对分块做 max_dimension 上限缩放
+            let tile = image.crop(x0, y0, x1 - x0, y1 - y0);
+            let (mut proc_tile, mut coord_scale) = fit_tile_to_max_dimension(&tile, max_dimension);
+            let mut memory_retry_count = 0u32;
 
-            // 带重试的识别
+            // 带内存不足重试的识别
             loop {
-                let rgb_tile = tile.to_rgb8();
+                let rgb_tile = proc_tile.to_rgb8();
 
                 match ocr.predict(vec![rgb_tile]) {
                     Ok(results) => {
                         let (mut kept, dropped) =
-                            collect_regions(&results, x0 as f32, y0 as f32, 1.0);
+                            collect_regions(&results, x0 as f32, y0 as f32, coord_scale);
                         regions.append(&mut kept);
                         low_conf_dropped += dropped;
-                        // 重置重试计数
-                        memory_retry_count = 0;
                         break;
                     }
                     Err(e) => {
                         let error_str = e.to_string();
-                        // 检查是否是内存分配错误
-                        if error_str.contains("allocate") || error_str.contains("memory") || error_str.contains("Failed to allocate") {
-                            warn!("分块 #{} 内存分配失败: {}", idx, e);
-                            memory_retry_count += 1;
-
-                            if memory_retry_count >= MAX_MEMORY_RETRIES {
-                                error!("分块处理达到最大重试次数，跳过此分块");
-                                memory_retry_count = 0;
-                                break;
-                            }
-
-                            // 缩小图像后重试此分块
-                            let retry_scale = 0.75f64;
-                            let retry_w = ((x1 - x0) as f64 * retry_scale) as u32;
-                            let retry_h = ((y1 - y0) as f64 * retry_scale) as u32;
-                            info!("重试分块 #{}，缩小至 {}x{}", idx, retry_w, retry_h);
-
-                            // 创建缩小的分块
-                            let smaller_tile = tile.resize(retry_w, retry_h, imageops::FilterType::Lanczos3);
-                            let rgb_tile = smaller_tile.to_rgb8();
-                            // 缩放后的局部坐标需要乘回比例才能落到整页坐标系
-                            let coord_scale = (x1 - x0) as f32 / retry_w.max(1) as f32;
-
-                            // 再次尝试
-                            match ocr.predict(vec![rgb_tile]) {
-                                Ok(results) => {
-                                    let (mut kept, dropped) =
-                                        collect_regions(&results, x0 as f32, y0 as f32, coord_scale);
-                                    regions.append(&mut kept);
-                                    low_conf_dropped += dropped;
-                                    memory_retry_count = 0;
-                                    break;
-                                }
-                                Err(_) => {
-                                    // 再次失败，跳过此分块
-                                    warn!("分块 #{} 重试后仍失败，跳过", idx);
-                                    memory_retry_count = 0;
-                                    break;
-                                }
-                            }
-                        } else {
+                        let is_memory = error_str.contains("allocate")
+                            || error_str.contains("memory")
+                            || error_str.contains("Failed to allocate");
+                        if !is_memory {
                             warn!("分块 #{} 识别失败: {}", idx, e);
                             break;
                         }
+                        warn!("分块 #{} 内存分配失败: {}", idx, e);
+                        memory_retry_count += 1;
+                        if memory_retry_count >= MAX_MEMORY_RETRIES
+                            || proc_tile.width().max(proc_tile.height()) <= MIN_TILE_DIMENSION
+                        {
+                            error!("分块处理达到最大重试次数或最小尺寸，跳过此分块");
+                            break;
+                        }
+
+                        let retry_w = ((proc_tile.width() as f64 * 0.75) as u32).max(1);
+                        let retry_h = ((proc_tile.height() as f64 * 0.75) as u32).max(1);
+                        info!("重试分块 #{}，缩小至 {}x{}", idx, retry_w, retry_h);
+                        proc_tile = proc_tile.resize_exact(
+                            retry_w,
+                            retry_h,
+                            imageops::FilterType::Lanczos3,
+                        );
+                        // 局部坐标 → 原分块像素坐标（x1-x0 为原分块宽）
+                        coord_scale = (x1 - x0) as f32 / retry_w.max(1) as f32;
                     }
                 }
             }
         }
 
-        // 显式释放大图像内存
-        drop(scaled);
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-
         // 合并分块结果（阅读顺序 + 重叠去重）并应用后处理
         let merged = merge_regions(regions);
-        // 归一化区域（÷ 缩放后整页尺寸），顺序 = merged 阅读顺序 = 文本顺序
-        let boxes: Vec<RegionBox> = merged.iter().map(|r| r.to_region_box(sw, sh)).collect();
+        // 归一化区域（÷ 原始渲染尺寸），顺序 = merged 阅读顺序 = 文本顺序
+        let boxes: Vec<RegionBox> = merged.iter().map(|r| r.to_region_box(width, height)).collect();
         let raw_text = merged
             .iter()
             .map(|r| r.text.as_str())
@@ -891,6 +986,70 @@ impl OcrService {
         }
         info!("分块 OCR 完成: {} 字符 ({} 个区域)", text.len(), merged.len());
         Ok(OcrOutcome { text, regions: boxes, low_conf_dropped })
+    }
+
+    /// 单张图识别 + 可疑页方向探测。
+    ///
+    /// 先按 0° 识别；若文本产量接近 0 且页面有墨迹（`is_suspect_page`），
+    /// 再尝试顺时针 90°/180°/270°，取非空白字符数最多的结果，
+    /// 并把区域坐标反变换回原页面方向。
+    ///
+    /// 返回 `(最佳结果, 采用的顺时针旋转角度, 是否建议高分辨率重试)`。
+    /// 建议高分辨率重试 = 旋转后文本仍低于阈值，或方向探测确实纠正了侧转页。
+    pub fn recognize_with_orientation_probe(
+        &mut self,
+        image: &DynamicImage,
+        max_dimension: u32,
+    ) -> Result<(OcrOutcome, u32, bool), OcrError> {
+        let first = self.recognize_with_regions(image, max_dimension)?;
+        let visual = measure_page_visual(image);
+        if !is_suspect_page(&first.text, visual) {
+            return Ok((first, 0, false));
+        }
+
+        let mut best = first;
+        let mut best_deg = 0u32;
+        let mut best_score = ocr_text_score(&best.text);
+
+        for deg in [90u32, 180, 270] {
+            let rotated = rotate_image_cw(image, deg);
+            match self.recognize_with_regions(&rotated, max_dimension) {
+                Ok(mut out) => {
+                    remap_regions_after_rotation(&mut out.regions, deg);
+                    let score = ocr_text_score(&out.text);
+                    if score > best_score {
+                        debug!(
+                            "可疑页方向探测命中: deg={}, chars {} -> {}",
+                            deg, best_score, score
+                        );
+                        best = out;
+                        best_deg = deg;
+                        best_score = score;
+                    }
+                }
+                Err(e) => warn!("可疑页方向探测 OCR 失败: deg={}, {}", deg, e),
+            }
+        }
+
+        let needs_high_res = is_suspect_page(&best.text, visual) || best_deg != 0;
+        Ok((best, best_deg, needs_high_res))
+    }
+
+    /// 按指定顺时针角度旋转后识别（高分辨率重试用），区域坐标反变换回原页面方向。
+    pub fn recognize_at_rotation(
+        &mut self,
+        image: &DynamicImage,
+        max_dimension: u32,
+        rotation_degrees: u32,
+    ) -> Result<OcrOutcome, OcrError> {
+        let deg = rotation_degrees % 360;
+        if deg == 0 {
+            return self.recognize_with_regions(image, max_dimension);
+        }
+        let rotated = rotate_image_cw(image, deg);
+        let mut out = self.recognize_with_regions(&rotated, max_dimension)?;
+        remap_regions_after_rotation(&mut out.regions, deg);
+        Ok(out)
     }
 
     /// 获取模型管理器（用于下载等操作）
@@ -919,7 +1078,7 @@ impl OcrService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::Luma;
+    use image::{Luma, Rgb, RgbImage};
 
     // ===== 测试工具 =====
 
@@ -1272,6 +1431,127 @@ mod tests {
         let raw = out.to_luma8().into_raw();
         assert!(raw.contains(&0), "on 模式应把低值拉到 0");
         assert!(raw.contains(&255), "on 模式应把高值拉到 255");
+    }
+
+    // ===== 2026-12-30：先分块再缩放 / 可疑页兜底回归 =====
+
+    /// 分块必须先于缩放：1414×2000 + max_dimension=1000 时先得到 2 个 1414×1200 横带，
+    /// 再各自缩到 1000×849（不是把整页压成 707×1000 后只有 1 块）。
+    #[test]
+    fn test_tiling_splits_before_scaling() {
+        let src = DynamicImage::ImageRgb8(RgbImage::new(1414, 2000));
+        let overlap = (TILE_MAX_DIMENSION as f32 * OVERLAP_RATIO) as u32;
+        let tiles = compute_tiles(1414, 2000, TILE_MAX_DIMENSION, overlap);
+        assert_eq!(tiles.len(), 2, "1414×2000 应分为 2 个横带");
+
+        for (x0, y0, x1, y1) in tiles {
+            let tile = src.crop(x0, y0, x1 - x0, y1 - y0);
+            assert_eq!(tile.width(), 1414);
+            let (proc_tile, coord_scale) = fit_tile_to_max_dimension(&tile, 1000);
+            assert_eq!(proc_tile.width(), 1000, "分块宽度应封顶到 1000");
+            assert!(proc_tile.height() <= 1000);
+            assert!(
+                (coord_scale - 1.414).abs() < 0.01,
+                "坐标缩放比例应为 1414/1000，实际 {}",
+                coord_scale
+            );
+        }
+
+        // max_dimension=2000 时，1414×1200 分块不再缩放，保留原始细节
+        let tile = src.crop(0, 0, 1414, 1200);
+        let (proc_tile, coord_scale) = fit_tile_to_max_dimension(&tile, 2000);
+        assert_eq!((proc_tile.width(), proc_tile.height()), (1414, 1200));
+        assert_eq!(coord_scale, 1.0);
+    }
+
+    /// 旋转后的归一化区域坐标必须能反变换回原页面方向（90/180/270）。
+    #[test]
+    fn test_remap_regions_after_rotation_roundtrip() {
+        let original = RegionBox {
+            x0: 0.1,
+            y0: 0.2,
+            x1: 0.3,
+            y1: 0.4,
+            text: "证书".to_string(),
+        };
+        for deg in [90u32, 180, 270] {
+            // 正向旋转：原始框 → 旋转后图上的归一化框
+            let rotated = match deg {
+                90 => RegionBox {
+                    x0: 1.0 - original.y1,
+                    y0: original.x0,
+                    x1: 1.0 - original.y0,
+                    y1: original.x1,
+                    text: original.text.clone(),
+                },
+                180 => RegionBox {
+                    x0: 1.0 - original.x1,
+                    y0: 1.0 - original.y1,
+                    x1: 1.0 - original.x0,
+                    y1: 1.0 - original.y0,
+                    text: original.text.clone(),
+                },
+                _ => RegionBox {
+                    x0: original.y0,
+                    y0: 1.0 - original.x1,
+                    x1: original.y1,
+                    y1: 1.0 - original.x0,
+                    text: original.text.clone(),
+                },
+            };
+            let mut regions = vec![rotated];
+            remap_regions_after_rotation(&mut regions, deg);
+            let back = &regions[0];
+            assert!((back.x0 - original.x0).abs() < 1e-5, "deg={} x0={}", deg, back.x0);
+            assert!((back.y0 - original.y0).abs() < 1e-5, "deg={} y0={}", deg, back.y0);
+            assert!((back.x1 - original.x1).abs() < 1e-5, "deg={} x1={}", deg, back.x1);
+            assert!((back.y1 - original.y1).abs() < 1e-5, "deg={} y1={}", deg, back.y1);
+        }
+    }
+
+    /// 可疑页判据：空白页与仅红章页不触发；有墨迹且文本近 0 才触发。
+    #[test]
+    fn test_suspect_page_detection() {
+        let white = DynamicImage::ImageRgb8(RgbImage::from_pixel(320, 453, Rgb([255, 255, 255])));
+        let v_white = measure_page_visual(&white);
+        assert_eq!(v_white.ink_ratio, 0.0);
+        assert!(!is_suspect_page("", v_white));
+
+        let stamp = DynamicImage::ImageRgb8(RgbImage::from_pixel(320, 453, Rgb([200, 30, 30])));
+        let v_stamp = measure_page_visual(&stamp);
+        assert!(v_stamp.red_ratio > 0.9);
+        assert_eq!(v_stamp.ink_ratio, 0.0, "纯红章不应计入墨迹");
+        assert!(!is_suspect_page("", v_stamp), "仅红章页不触发高分辨率重识别");
+
+        let mut content = RgbImage::from_pixel(320, 453, Rgb([255, 255, 255]));
+        for y in 100..120 {
+            for x in 100..120 {
+                content.put_pixel(x, y, Rgb([20, 20, 20]));
+            }
+        }
+        let v_content = measure_page_visual(&DynamicImage::ImageRgb8(content));
+        assert!(
+            v_content.ink_ratio >= SUSPECT_MIN_INK_RATIO,
+            "20×20 黑块应被识别为有墨迹: {}",
+            v_content.ink_ratio
+        );
+        assert!(is_suspect_page("", v_content));
+        assert!(is_suspect_page("证书", v_content));
+        assert!(!is_suspect_page(&"合同".repeat(20), v_content), "长文本正常页不触发");
+    }
+
+    #[test]
+    fn test_ocr_text_score_ignores_whitespace() {
+        assert_eq!(ocr_text_score("  a b\n c\t"), 3);
+        assert_eq!(ocr_text_score(""), 0);
+    }
+
+    #[test]
+    fn test_high_res_retry_dimension_bounds() {
+        assert_eq!(high_res_retry_dimension(500), 2400);
+        assert_eq!(high_res_retry_dimension(1000), 2400);
+        assert_eq!(high_res_retry_dimension(2000), 3000);
+        assert_eq!(high_res_retry_dimension(3000), 3000);
     }
 
     // ===== 模型集成测试（默认忽略） =====

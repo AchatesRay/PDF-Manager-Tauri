@@ -1,5 +1,10 @@
 # MEMORY.md
 
+- [m33] 旧库升级硬约定（2026-12-30）：v7 索引必须在 MIGRATIONS 加列之后创建，不可放 SCHEMA；旧 OCR done 页回填 ocr/ocr、pdfs 回填 full_ready/partial_error + indexed_pages；回归入口 db::run_schema_and_migrations。 @(2026-12-30)
+- [m32] WAL 落盘（2026-12-30）：退出/数据目录迁移前统一调 db::checkpoint_wal（PRAGMA wal_checkpoint(TRUNCATE)）；只拷主库会丢 -wal 中已提交页（实测 id=124 丢 66 页）。 @(2026-12-30)
+- [m31] OCR 质量修复（2026-12-30）：默认 max_dimension 1000→2000；recognize_with_tiling 必须先按原图切全宽横带再对分块缩放；可疑页（非空白字符<24 且 320px ink_ratio≥0.00025）做 90/180/270 方向探测 + 2400~3000 高分辨率重试，纯红章页 ink=0 不触发。 @(2026-12-30)
+- [m30] 文字型 PDF（2026-12-30）：索引必须原生文本优先（即使旧 OCR 已 done 也覆盖并重写 native）；PdfService::detect_type 改用 pdfium 逐页 usable 占比（≥50% text / >0 mixed / 0 scanned），索引完成时回写修正 pdf_type，不再用 pdf-extract。 @(2026-12-30)
+- [m29] 真实旧库升级验证口径（2026-12-30）：旧库里 OCR 空文本 done 页也属于已 OCR，coverage/text_source 回填 ocr/ocr；可搜索页数统计仍只算非空文本（旧库实测 3810 页 ocr、可搜索 3713）。 @(2026-12-30)
 - [m21] 关键页优先改造口径（2026-12-30）：schema v7 + 独立 start_index/get_index_coverage/get_key_page_map/set_page_key/ocr_page/search_with_expansion 命令；旧 start_ocr 保留为兼容全量路径。 @(2026-12-30)
 - [m22] pdfium 原生文本/书签/视觉体检必须经 PdfService 唯一 worker 线程（禁止新线程 new Pdfium）；原生文本写 pdf_pages.ocr_text 并用 text_source/coverage_state 区分来源。 @(2026-12-30)
 - [m23] 关键页默认：≤12 页全量；>12 页 key_page 模式，必选页（封面/目录/签章/附件/关键条款/手动）不占预算，其余预算 max(6,min(ceil(8%*N),24))；跳过页不得标 done 伪装完成。 @(2026-12-30)

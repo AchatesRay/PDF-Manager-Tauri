@@ -24,12 +24,14 @@ use crate::models::{
 use crate::services::chunk_service::{build_chunks, content_hash};
 use crate::services::contract_roles::looks_like_toc;
 use crate::services::index_job::IndexRuntime;
-use crate::services::memory_monitor::{can_start_task, estimate_task_memory};
+use crate::services::memory_monitor::{can_start_task, estimate_task_memory, is_low_memory};
 use crate::services::model_manager::ModelType;
 use crate::services::native_text::{clean_native_text, extract_printed_page_number};
-use crate::services::ocr_service::{OcrService, PreprocessMode};
+use crate::services::ocr_service::{
+    high_res_retry_dimension, ocr_text_score, OcrService, PreprocessMode,
+};
 use crate::services::page_selector::{plan_pages, PageSignal, SelectionInput, SHORT_DOC_PAGE_LIMIT};
-use crate::services::pdf_service::PdfService;
+use crate::services::pdf_service::{classify_pdf_type, PdfService};
 use crate::services::query_expander::{
     detect_query_intents, expand_query, retrieval_terms, suggested_page_roles,
 };
@@ -1050,13 +1052,68 @@ fn ocr_page_core(
             .map_err(|e| format!("渲染页面 {} 失败: {}", page_number, e))?
     };
 
-    let outcome = {
+    // 可疑页兜底：0° 识别；若「文本产量接近 0 且页面有墨迹」，再试 90°/180°/270°，
+    // 并在内存允许时以高分辨率（2400~3000px）重识别；任何兜底失败都保留已有最佳结果。
+    let (mut outcome, rotation, needs_high_res) = {
         let mut svc = ocr_service
             .lock()
             .map_err(|e| format!("OCR服务锁定失败: {}", e))?;
-        svc.recognize_with_regions(&image, dim)
+        svc.recognize_with_orientation_probe(&image, dim)
             .map_err(|e| format!("OCR识别失败: page={}, {}", page_number, e))?
     };
+
+    if needs_high_res && !is_low_memory() {
+        let high_dim = high_res_retry_dimension(dim);
+        if high_dim > dim {
+            // 先释放 OCR 锁再渲染高分辨率图，保持与其它路径一致的「先 pdf 后 ocr」锁顺序。
+            let high_render = {
+                let svc = pdf_service
+                    .lock()
+                    .map_err(|e| format!("PDF服务锁定失败: {}", e))?;
+                svc.render_page_with_limit(
+                    Path::new(storage_path),
+                    page_number as u32,
+                    high_dim,
+                )
+            };
+            match high_render {
+                Ok(high_image) => {
+                    let retry = {
+                        let mut svc = ocr_service
+                            .lock()
+                            .map_err(|e| format!("OCR服务锁定失败: {}", e))?;
+                        svc.recognize_at_rotation(&high_image, high_dim, rotation)
+                    };
+                    match retry {
+                        Ok(high_outcome) => {
+                            let before = ocr_text_score(&outcome.text);
+                            let after = ocr_text_score(&high_outcome.text);
+                            if after > before {
+                                info!(
+                                    "可疑页高分辨率重识别生效: pdf_id={}, page={}, {} -> {}px, rotation={}°, 有效字符 {} -> {}",
+                                    pdf_id, page_number, dim, high_dim, rotation, before, after
+                                );
+                                outcome = high_outcome;
+                            } else {
+                                debug!(
+                                    "可疑页高分辨率重识别未提升: pdf_id={}, page={}, 有效字符 {} -> {}",
+                                    pdf_id, page_number, before, after
+                                );
+                            }
+                        }
+                        Err(e) => warn!(
+                            "可疑页高分辨率重识别失败，保留原结果: pdf_id={}, page={}, {}",
+                            pdf_id, page_number, e
+                        ),
+                    }
+                }
+                Err(e) => warn!(
+                    "可疑页高分辨率渲染失败，保留原结果: pdf_id={}, page={}, {}",
+                    pdf_id, page_number, e
+                ),
+            }
+        }
+    }
     let (text, regions, low_conf_dropped) = (outcome.text, outcome.regions, outcome.low_conf_dropped);
 
     if text.trim().is_empty() {
@@ -1151,6 +1208,7 @@ fn upsert_native_page(
             "UPDATE pdf_pages
              SET ocr_text = ?1, ocr_status = 'done', text_source = 'native',
                  coverage_state = 'native', coverage_note = NULL,
+                 ocr_regions = NULL, ocr_low_conf = 0,
                  content_hash = ?2, pipeline_version = ?3
              WHERE pdf_id = ?4 AND page_number = ?5",
             params![
@@ -1340,23 +1398,33 @@ fn run_index_job_inner(
             continue;
         }
         let existed = existing.get(&pn);
-        let already_indexed = existed.map(|e| e.indexed).unwrap_or(false);
+        let mut already_indexed = existed.map(|e| e.indexed).unwrap_or(false);
 
         let mut text: Option<String> = None;
         let mut text_source = TextSource::None;
-        if already_indexed {
+        let mut native_usable_page = false;
+
+        // 原生文本优先（2026-12-30）：只要本页原生文字层通过体检，就覆盖旧 OCR 文本，
+        // 并标记为待写入 native。否则文字型 PDF 会继续复用旧 OCR 结果，
+        // 既得不到更好的原生文本，也无法把覆盖度/搜索索引切换为 native。
+        if analysis_page.metrics.usable {
+            let cleaned = clean_native_text(&analysis_page.text);
+            if !cleaned.trim().is_empty() {
+                text = Some(cleaned);
+                text_source = TextSource::Native;
+                native_usable_page = true;
+                native_usable_count += 1;
+                // 步骤 8 只写 !already_indexed 的原生页；旧 OCR 页也必须重写
+                already_indexed = false;
+            }
+        }
+        // 原生不可用才复用历史 OCR 文本（扫描件可跳过重复 OCR）
+        if text.is_none() && already_indexed {
             if let Some(e) = existed {
                 if !e.text.trim().is_empty() {
                     text = Some(e.text.clone());
                     text_source = e.text_source;
                 }
-            }
-        } else if analysis_page.metrics.usable {
-            let cleaned = clean_native_text(&analysis_page.text);
-            if !cleaned.trim().is_empty() {
-                text = Some(cleaned);
-                text_source = TextSource::Native;
-                native_usable_count += 1;
             }
         }
 
@@ -1374,7 +1442,7 @@ fn run_index_job_inner(
         sig.text = text;
         sig.text_source = text_source;
         sig.already_indexed = already_indexed;
-        sig.native_usable = analysis_page.metrics.usable && text_source == TextSource::Native;
+        sig.native_usable = native_usable_page;
         sig.visual = analysis_page.visual;
         sig.printed_page = printed_page;
         sig.manual_key = existed.map(|e| e.manual_key).unwrap_or(false);
@@ -1407,10 +1475,11 @@ fn run_index_job_inner(
             if p < 1 || p > page_count || probe_pages.contains(&p) {
                 continue;
             }
+            // 原生文本已可用的页不得再进入探测 OCR（否则会把 native 文本覆盖成 OCR）
             let already = signals
                 .iter()
                 .find(|s| s.page_number == p)
-                .map(|s| s.already_indexed)
+                .map(|s| s.already_indexed || s.native_usable)
                 .unwrap_or(false);
             if !already {
                 probe_pages.push(p);
@@ -2019,12 +2088,17 @@ fn run_index_job_inner(
             None
         };
 
+        // 用本次逐页原生文本体检结果修正 pdf_type（旧版 pdf-extract 曾把 13 个带文字层的
+        // 文件误判为 scanned；重索引时顺带纠正）。
+        let detected_pdf_type =
+            classify_pdf_type(native_usable_count, page_count.max(0) as usize).to_string();
+
         conn.execute(
             "UPDATE pdfs
              SET status = ?1, index_state = ?2, index_mode = ?3,
                  indexed_pages = ?4, key_pages = ?5, analysis_version = ?6,
-                 error_message = ?7, updated_at = datetime('now')
-             WHERE id = ?8",
+                 pdf_type = ?7, error_message = ?8, updated_at = datetime('now')
+             WHERE id = ?9",
             params![
                 pdf_status,
                 final_state,
@@ -2032,6 +2106,7 @@ fn run_index_job_inner(
                 indexed_count,
                 key_count,
                 PIPELINE_VERSION,
+                detected_pdf_type,
                 error_message.as_deref(),
                 pdf_id
             ],
@@ -2470,5 +2545,40 @@ mod tests {
             )
             .unwrap();
         assert_eq!(still_running, 0);
+    }
+
+    #[test]
+    fn upsert_native_page_replaces_legacy_ocr_and_clears_stale_regions() {
+        let conn = mem_conn();
+        insert_pdf(&conn, 1, "文字型.pdf", 1);
+        conn.execute(
+            "INSERT INTO pdf_pages
+                 (pdf_id, page_number, ocr_text, ocr_status, text_source, coverage_state, ocr_regions, ocr_low_conf)
+             VALUES (1, 1, '旧 OCR 文本', 'done', 'ocr', 'ocr', '[{\"x0\":0.1}]', 5)",
+            [],
+        )
+        .unwrap();
+
+        upsert_native_page(&conn, 1, 1, "原生文字层内容").unwrap();
+
+        let (text, source, coverage, regions, low_conf): (
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT ocr_text, text_source, coverage_state, ocr_regions, COALESCE(ocr_low_conf, 0)
+                 FROM pdf_pages WHERE pdf_id = 1 AND page_number = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(text, "原生文字层内容");
+        assert_eq!(source, "native");
+        assert_eq!(coverage, "native");
+        assert!(regions.is_none(), "切换为原生文本后必须清除旧 OCR 高亮坐标");
+        assert_eq!(low_conf, 0);
     }
 }

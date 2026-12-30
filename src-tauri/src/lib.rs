@@ -284,8 +284,28 @@ pub fn run() {
             commands::settings::set_ocr_preprocess_mode,
             commands::settings::open_pdf_externally,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            // 退出前将 WAL 合并回主库并截断：避免用户/备份工具「只拷 pdf-manager.db」
+            // 时丢掉尚在 -wal 中的已提交页（真实旧库曾出现 66 页丢失）。
+            if let tauri::RunEvent::Exit = event {
+                if let Some(db) = app_handle.try_state::<db::Db>() {
+                    match db.lock() {
+                        Ok(conn) => {
+                            match db::checkpoint_wal(&conn) {
+                                Ok(true) => info!("退出前 WAL checkpoint 完成"),
+                                Ok(false) => warn!("退出前 WAL checkpoint 未完全截断（仍有占用）"),
+                                Err(e) => warn!("退出前 WAL checkpoint 失败: {}", e),
+                            }
+                        }
+                        Err(e) => warn!("退出前获取数据库锁失败，跳过 WAL checkpoint: {}", e),
+                    }
+                } else {
+                    warn!("退出前未找到数据库状态，跳过 WAL checkpoint");
+                }
+            }
+        });
 }
 
 /// 初始化早期日志（生成日志文件）

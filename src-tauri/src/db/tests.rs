@@ -335,3 +335,149 @@ fn test_schema_v7_selective_index_structure() {
         )
         .is_err());
 }
+
+// ===== 2026-12-30：旧版 v6 库升级回归（启动阻断 + 旧数据回填） =====
+
+/// 旧安装版（exe 1.2.0，schema v6）的真实表结构：没有 v7 新列，
+/// 因此旧代码在 SCHEMA 阶段建 idx_pdfs_index_state / idx_pages_coverage 会直接报
+/// `no such column: index_state`，导致 init_database 返回 Err、应用无法启动。
+const LEGACY_V6_SCHEMA: &str = r#"
+CREATE TABLE folders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    parent_id INTEGER,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (parent_id) REFERENCES folders(id) ON DELETE SET NULL
+);
+CREATE TABLE pdfs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    folder_id INTEGER,
+    filename TEXT NOT NULL,
+    original_path TEXT,
+    storage_path TEXT NOT NULL,
+    file_size INTEGER DEFAULT 0,
+    page_count INTEGER DEFAULT 0,
+    pdf_type TEXT CHECK(pdf_type IN ('text', 'scanned', 'mixed')) DEFAULT 'scanned',
+    status TEXT CHECK(status IN ('pending', 'processing', 'done', 'error')) DEFAULT 'pending',
+    error_message TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (folder_id) REFERENCES folders(id) ON DELETE SET NULL
+);
+CREATE TABLE pdf_pages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pdf_id INTEGER NOT NULL,
+    page_number INTEGER NOT NULL,
+    ocr_text TEXT,
+    ocr_status TEXT CHECK(ocr_status IN ('pending', 'processing', 'done', 'error')) DEFAULT 'pending',
+    thumbnail_path TEXT,
+    FOREIGN KEY (pdf_id) REFERENCES pdfs(id) ON DELETE CASCADE
+);
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE INDEX idx_pdfs_folder ON pdfs(folder_id);
+CREATE INDEX idx_pdfs_status ON pdfs(status);
+CREATE INDEX idx_pages_pdf ON pdf_pages(pdf_id);
+"#;
+
+#[test]
+fn test_legacy_v6_db_upgrade_backfills_and_is_idempotent() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(LEGACY_V6_SCHEMA).unwrap();
+    conn.execute_batch(
+        r#"
+INSERT INTO pdfs (id, filename, storage_path, page_count, pdf_type, status)
+VALUES (1, 'full.pdf', '/x/full.pdf', 3, 'scanned', 'pending');
+INSERT INTO pdfs (id, filename, storage_path, page_count, pdf_type, status)
+VALUES (2, 'partial.pdf', '/x/partial.pdf', 2, 'scanned', 'pending');
+INSERT INTO pdf_pages (pdf_id, page_number, ocr_text, ocr_status) VALUES
+    (1, 1, '第一页文本', 'done'),
+    (1, 2, '第二页文本', 'done'),
+    (1, 3, '', 'done'),
+    (2, 1, '部分文本', 'done'),
+    (2, 2, '', 'pending');
+"#,
+    )
+    .unwrap();
+
+    // 旧库升级：必须先加列、后建索引，整体不得返回 Err
+    super::run_schema_and_migrations(&conn).expect("旧 v6 库升级不应失败");
+
+    // v7 索引已创建
+    let idx_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
+             AND name IN ('idx_pdfs_index_state', 'idx_pages_coverage')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(idx_count, 2, "v7 两个索引应在迁移后存在");
+
+    // 旧 OCR 完成页回填为 ocr/ocr（包括文本为空的空白/仅印章页）
+    let (ts, cs): (String, String) = conn
+        .query_row(
+            "SELECT text_source, coverage_state FROM pdf_pages WHERE pdf_id = 1 AND page_number = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((ts.as_str(), cs.as_str()), ("ocr", "ocr"));
+
+    let (ts_empty, cs_empty): (String, String) = conn
+        .query_row(
+            "SELECT text_source, coverage_state FROM pdf_pages WHERE pdf_id = 1 AND page_number = 3",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((ts_empty.as_str(), cs_empty.as_str()), ("ocr", "ocr"));
+
+    // 未完成页不得被回填为已索引
+    let (ts_pending, cs_pending): (String, String) = conn
+        .query_row(
+            "SELECT text_source, coverage_state FROM pdf_pages WHERE pdf_id = 2 AND page_number = 2",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((ts_pending.as_str(), cs_pending.as_str()), ("none", "unindexed"));
+
+    // 全量 OCR 完成的旧 PDF：full_ready，indexed_pages 只计非空文本页（2/3，空页不算可搜索）
+    let (state1, indexed1, status1): (String, i64, String) = conn
+        .query_row(
+            "SELECT index_state, indexed_pages, status FROM pdfs WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state1, "full_ready");
+    assert_eq!(indexed1, 2);
+    assert_eq!(status1, "done");
+
+    // 部分完成：如实标 partial_error，不假装完成
+    let (state2, indexed2): (String, i64) = conn
+        .query_row(
+            "SELECT index_state, indexed_pages FROM pdfs WHERE id = 2",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state2, "partial_error");
+    assert_eq!(indexed2, 1);
+
+    // 幂等：再次启动执行迁移不得改写结果
+    super::run_schema_and_migrations(&conn).expect("二次执行应幂等");
+    let state1_after: String = conn
+        .query_row("SELECT index_state FROM pdfs WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(state1_after, "full_ready");
+}
+
+#[test]
+fn test_checkpoint_wal_returns_ok() {
+    // 内存库无 WAL 文件，PRAGMA 仍返回 (0, -1, -1)；验证语句与三元组解码可用。
+    let conn = Connection::open_in_memory().unwrap();
+    let completed = super::checkpoint_wal(&conn).expect("checkpoint_wal 不应报错");
+    assert!(completed, "busy=0 应返回 Ok(true)");
+}
