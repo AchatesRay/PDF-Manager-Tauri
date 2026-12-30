@@ -206,13 +206,14 @@ pub fn run() {
             // 重启恢复（Phase 1/3）：页级结果已落库，中断的索引任务自动续跑
             let interrupted_index_jobs = {
                 let db_state = app.state::<std::sync::Mutex<rusqlite::Connection>>();
-                match db_state.lock() {
+                let collected = match db_state.lock() {
                     Ok(conn) => commands::index::collect_interrupted_index_jobs(&conn),
                     Err(e) => {
                         warn!("收集中断索引任务失败: {}", e);
                         Vec::new()
                     }
-                }
+                };
+                collected
             };
             if !interrupted_index_jobs.is_empty() {
                 info!(

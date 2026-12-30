@@ -802,7 +802,7 @@ impl PdfService {
     fn measure_page_visual(page: &PdfPage<'_>, page_number: u32) -> VisualSignal {
         let config = PdfRenderConfig::new().set_target_width(320);
         match page.render_with_config(&config) {
-            Ok(bitmap) => measure_visual_pixels(bitmap.as_raw_bytes()),
+            Ok(bitmap) => measure_visual_pixels(&bitmap.as_raw_bytes()),
             Err(e) => {
                 warn!("视觉体检渲染失败，忽略本页视觉信号: page={}, {}", page_number, e);
                 VisualSignal::default()

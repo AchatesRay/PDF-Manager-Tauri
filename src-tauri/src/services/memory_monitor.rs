@@ -189,7 +189,11 @@ mod tests {
         let full = estimate_task_memory(500, 2000, &ModelType::Mobile);
         assert_eq!(estimate_task_memory(0, 2000, &ModelType::Mobile), model_only);
         assert_eq!(one, model_only + estimate_page_memory(2000));
-        assert_eq!(two, one, "峰值固定 2 页图像，不应随总页数增长");
+        assert_eq!(
+            two,
+            model_only + estimate_page_memory(2000) * 2,
+            "2 页文档的峰值按 2 页图像估算"
+        );
         assert_eq!(full, two, "大文档估算不高于 2 页峰值，关键页模式无需按总页数放大");
     }
 

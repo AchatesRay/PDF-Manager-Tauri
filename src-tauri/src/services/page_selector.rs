@@ -389,7 +389,7 @@ pub fn plan_pages(input: &SelectionInput) -> SelectionPlan {
         }
     }
 
-    for target in continuation_targets {
+    for &target in &continuation_targets {
         if let Some(sig) = signals.iter().find(|s| s.page_number == target) {
             if sig.already_indexed && sig.text.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false) {
                 continue;

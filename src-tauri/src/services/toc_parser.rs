@@ -114,7 +114,7 @@ fn infer_level(title: &str) -> u32 {
     let digits = prefix.chars().filter(|c| c.is_ascii_digit()).count();
     let dots = prefix.chars().filter(|c| *c == '.').count();
     if digits > 0 && dots > 0 {
-        return (dots + 1).min(4);
+        return ((dots + 1).min(4)) as u32;
     }
     // 一、二、三、
     if t.chars().next().map(|c| matches!(c, '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十')).unwrap_or(false)

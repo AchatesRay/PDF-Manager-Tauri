@@ -175,25 +175,24 @@ fn collapse_spaces(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
-    let mut prev_space = false;
     while i < chars.len() {
         let c = chars[i];
         if c == ' ' || c == '\u{3000}' {
-            if prev_space {
-                i += 1;
-                continue;
+            // 连续空白视为一段，向前看到下一个非空白字符后再判断是否为中文之间。
+            let mut j = i;
+            while j < chars.len() && (chars[j] == ' ' || chars[j] == '\u{3000}') {
+                j += 1;
             }
             let prev_is_cjk = i > 0 && is_cjk(chars[i - 1]);
-            let next_is_cjk = i + 1 < chars.len() && is_cjk(chars[i + 1]);
+            let next_is_cjk = j < chars.len() && is_cjk(chars[j]);
             if !(prev_is_cjk && next_is_cjk) {
                 out.push(' ');
-                prev_space = true;
             }
+            i = j;
         } else {
             out.push(c);
-            prev_space = false;
+            i += 1;
         }
-        i += 1;
     }
     out
 }

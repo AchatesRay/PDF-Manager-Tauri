@@ -811,25 +811,27 @@ fn spawn_index_worker(
     pdf_id: i64,
     requested_mode: Option<IndexMode>,
 ) {
+    // 工作线程需要持有 AppHandle 的克隆；原始句柄留给线程启动失败分支清理占位。
+    let worker_handle = app_handle.clone();
     let spawned = std::thread::Builder::new()
         .name(format!("index-worker-{}", pdf_id))
         .spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_index_job_inner(&app_handle, pdf_id, requested_mode)
+                run_index_job_inner(&worker_handle, pdf_id, requested_mode)
             }));
             match outcome {
                 Ok(Ok(())) => debug!("索引工作线程正常结束: pdf_id={}", pdf_id),
                 Ok(Err(e)) => {
                     error!("索引工作线程失败: pdf_id={}, {}", pdf_id, e);
-                    mark_index_failed(&app_handle, pdf_id, &e);
+                    mark_index_failed(&worker_handle, pdf_id, &e);
                 }
                 Err(payload) => {
                     let msg = panic_message(payload.as_ref());
                     error!("索引工作线程 PANIC（已捕获）: pdf_id={}, {}", pdf_id, msg);
-                    mark_index_failed(&app_handle, pdf_id, &format!("内部异常: {}", msg));
+                    mark_index_failed(&worker_handle, pdf_id, &format!("内部异常: {}", msg));
                 }
             }
-            app_handle.state::<IndexRuntime>().finish(pdf_id);
+            worker_handle.state::<IndexRuntime>().finish(pdf_id);
         });
     match spawned {
         Ok(_) => info!("索引工作线程已启动: pdf_id={}", pdf_id),

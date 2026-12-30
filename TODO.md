@@ -2,23 +2,24 @@
 
 > 跨会话交接入口。每次整体重写，只反映当前待办，不累加历史。
 
-## 当前状态（2026-10-27）
+## 当前状态（2026-12-30）
 
-新增「内容搜索结果按 PDF 聚合 + 文件列表联动」功能（commit `13abd46`，已推送 main）：
+关键页改造（`bd59771` 拉取后）首次实测：自动化 L1–L3 修复后全绿，L5 仅完成开发版后端启动冒烟。详见 `Output/key-page-test/测试执行报告-2026-12-30.md`（过程产物不入库）。
 
-- 前端 `src/lib/components/SearchResults.svelte`：内容搜索结果按 `pdf_id` 聚合，一个 PDF 只显示一行；行内显示文件名、该 PDF 总命中数、当前预览页片段；去掉 `P3` 页码徽标；上下条切换时片段与高亮同步更新。
-- 结果行文件名列与片段列之间新增拖拽分隔条，宽度限制 80–420px，写入 `localStorage` 持久化。
-- 新增 store `revealPdfId`（`src/lib/stores/index.ts`），搜索面板点击结果后通知 PDF 列表定位。
-- `src/lib/components/PdfList.svelte` + `PdfListItem.svelte`：按 `data-pdf-id` 查找文件行，目标不在当前目录时先切换目录，再 `scrollIntoView` 并用描边短暂高亮。
-- 文件名搜索结果点击也复用同一套列表定位逻辑。
-- 不涉及后端搜索接口/索引结构变更；方案记录见 `docs/optimization/content-search-grouping.md`。
-- 验证情况：本地 `npm run build` 通过（仅存量 a11y 警告）；GitHub Actions `build-windows`（run 40428256181）**成功**：Rust 单测、release 构建、便携包打包全部通过。
-- 便携包：`Output/内容搜索聚合/pdf-manager-win-x64.zip`（22.9 MB，SHA256 `51FBF7F75125AF92C86DF4B12AC0ADC7C5BB4D52C21DAA85FDDF0337DBF4C8E0`），已解压到同目录 `pdf-manager-win-x64/`；exe 版本 1.2.0。
-- 本机仍无 Rust / MSVC Build Tools，未做本地 `cargo check`；便携包由 GitHub Actions 构建。
+- 修复并通过：5 个编译错误（E0308/E0382/E0597，`commands/index.rs`、`lib.rs`、`services/pdf_service.rs`、`services/page_selector.rs`、`services/toc_parser.rs`）+ 2 个失败单测（`native_text.rs` 的 `collapse_spaces` 生产逻辑修复、`memory_monitor.rs` 过时断言修正）。
+- L1：`cargo test --lib` 152 通过 / 0 失败 / 1 ignored；被忽略的 OCR 模型集成测试用合成样图 + 本机 `src-tauri/target/debug/models` 单独跑通（2.85s）→ 合计 153/153。
+- L2：`cargo check` 通过（21.75s，6 条警告）。L3：`tsc --noEmit` 0 错误、`npm run build` 通过（6.09s，存量 a11y 警告）。
+- L4：未新增仓库内集成测试；仅用一次性探针对真实 PDF 跑 `PdfService::analyze_document`（4 页、451ms，原生文本 usable=true，但 ink/red 视觉信号均为 0）。
+- L5：`npm run tauri dev` 编译完成（3m16s），应用后端初始化成功（隔离目录 `Output/key-page-test/e2e-data`、PP-OCRv5 Mobile、搜索索引 v5→v7 自动备份重建）；但窗口创建报 `WebView2 error 0x800700AA 请求的资源在使用中`，CUA 访问应用审批超时，界面与手工用例未验证。应用与 vite 已停止。
+- L6：性能基线未测。
 
 ## 待办
 
-- [ ] 用户实测：内容搜索一个 PDF 多页命中只显示一行；点击结果自动切换目录并在 PDF 列表定位；拖动文件名列宽后重启应用保持。
+- [ ] 关键页 L5：在正常桌面环境复测开发版窗口能否创建；若 WebView2 0x800700AA 仍现，排查占用后按测试计划走 12 步核心流程。
+- [ ] 关键页 L5/L4：补齐 D1–D13 夹具（需真正纯扫描图片 PDF 或合成样张），跑完 36 条手工用例；把 L4 集成测试正式落到仓库并记录结果。
+- [ ] 关键页 L6：定基准机器与可重复夹具后测 8 项性能指标。
+- [ ] 复核两处嫌疑：`ink_ratio/red_ratio` 为 0 是否为视觉信号提取缺陷；`native_text::collapse_spaces` 生产逻辑改动是否符合预期（提交中已包含，待用户审阅）。
+- [ ] 旧待办：用户实测内容搜索聚合（一个 PDF 多页命中只显示一行、点击定位、列宽持久化）。
 - [ ] 旧待办：用户验收「导入文件夹 / 模型下载提示 / 目录分离 / 旧模型自动复制」。
 - [ ] README「数据存储」章节仍待更新：`models/`、`logs/` 固定于安装目录，不随数据目录迁移。
 - [ ] GitHub Release 尚未发布新 tag/版本（当前最新 Release 仍是 v1.2.0）。
@@ -27,7 +28,11 @@
 
 ## 接手指引
 
-- 本次改动集中在 `src/lib/components/SearchResults.svelte`、`src/lib/components/PdfList.svelte`、`src/lib/components/PdfListItem.svelte`、`src/lib/stores/index.ts`。
-- 前端构建：`npm run build`；后端验证需先 `call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"` 再 `cargo check --tests`。
-- 内容搜索聚合要点：后端仍按页返回，前端用 `Map<number, PdfSearchGroup>` 按 `pdf_id` 聚合；保留每页原始结果与首次出现的扁平索引，供上下条匹配级导航复用。
-- 列表定位要点：`revealPdfId` 只发一次请求，`PdfList` 消费后立即置空；跨目录判断使用 `folderContains`，已包含目标文件的父目录不重复切换。
+- 本轮修复集中在 `src-tauri/src/commands/index.rs`、`src-tauri/src/lib.rs`、`src-tauri/src/services/{memory_monitor,native_text,page_selector,pdf_service,toc_parser}.rs`；修改前原件备份在 `Output/key-page-test/backup/`。
+- 构建/测试命令（先注入 MSVC 与 cargo PATH）：
+  - `call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"`
+  - `set PATH=%USERPROFILE%\.cargo\bin;%PATH%`，`cd src-tauri`
+  - `cargo check`；`cargo test --lib`；OCR 集成测试：`PDF_MANAGER_TEST_DATA_DIR=<含models目录> PDF_MANAGER_TEST_IMAGE=<图片> cargo test --lib -- --ignored ocr_model_integration_recognize`
+- `npm run build` / `npm run tauri dev` 的 vite esbuild 在当前沙箱可能报 spawn EPERM，需在非受限环境运行；`PDF_MANAGER_DATA_DIR` 只隔离数据库/存储，搜索索引仍在 exe 同目录，dev 版会指向 `src-tauri/target/debug/index`（旧版本会自动备份为 `index.bak` 后重建）。
+- 日志与证据：`Output/key-page-test/logs/`（cargo-check/cargo-test/npm-build/tauri-dev/real-pdf-analysis）；L5 启动日志含 WebView2 错误原文。
+- CUA 对 `pdf-manager.exe` 的应用访问审批已超时且未授予，本会话内不要再重试 Computer Use 操作该应用。
