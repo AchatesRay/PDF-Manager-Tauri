@@ -222,6 +222,9 @@ src/lib/components/App.svelte
 
 > 状态：单元测试与静态门禁已补齐；本地无 Rust/MSVC 工具链（m18），
 > `cargo check` / `cargo test` 与真实 PDF 端到端验收**尚未执行**，不伪造通过结果。
+>
+> 完整测试计划（D1–D13 夹具、44 个单元测试盘点、A–F 组 36 个集成/端到端/性能用例、红线追踪、
+> 执行记录模板）见：[key-page-test-plan.md](./key-page-test-plan.md)。
 
 ### 3.1 新增/补齐的测试（源文件静态统计）
 
