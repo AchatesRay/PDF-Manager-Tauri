@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { searchResults, selectedPdfId, selectedFolderId, revealPdfId, showSearchResults, searchMode, filenameSearchResults, selectedPdfPath, jumpToPage, selectedPdfPageCount, folders, searchQuery, pageHighlight, searchRevision } from '../stores';
+  import { searchResults, selectedPdfId, selectedFolderId, revealPdfId, showSearchResults, searchMode, filenameSearchResults, selectedPdfPath, jumpToPage, selectedPdfPageCount, folders, searchQuery, pageHighlight, searchRevision, searchCoverageNotice } from '../stores';
   import type { SearchResult, PdfInfo } from '../api';
   import { getPdfDetail, getPageMatches } from '../api';
   import { onMount } from 'svelte';
@@ -313,6 +313,12 @@
 </script>
 
 {#if $showSearchResults}
+  {#if $searchMode === 'content' && $searchCoverageNotice}
+    <div class="coverage-notice" title={$searchCoverageNotice}>
+      <span class="notice-icon">ⓘ</span>
+      <span>{$searchCoverageNotice}</span>
+    </div>
+  {/if}
   {#if $searchMode === 'content'}
     {#if $searchResults.length > 0}
       <div class="search-results">
@@ -404,6 +410,23 @@
 {/if}
 
 <style>
+  .coverage-notice {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    font-size: 11px;
+    color: #92400e;
+    background: #fffbeb;
+    border-top: 1px solid #fde68a;
+    flex-shrink: 0;
+  }
+
+  .coverage-notice .notice-icon {
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+
   .search-results {
     background: var(--bg-secondary, #ffffff);
     border-top: 1px solid var(--border, #e5e7eb);

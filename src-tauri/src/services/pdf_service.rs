@@ -1,4 +1,6 @@
 use crate::models::PdfType;
+use crate::services::native_text::{analyze_native_text, NativeTextMetrics};
+use crate::services::page_selector::VisualSignal;
 use image::DynamicImage;
 use pdfium_render::prelude::*;
 use std::path::Path;
@@ -13,13 +15,56 @@ const DEFAULT_MAX_RENDER_DIMENSION: u32 = 2000;
 /// 避免任务无限悬挂（P0-10 兜底）
 const RENDER_TIMEOUT_SECS: u64 = 120;
 
-/// 渲染请求：(路径, 页码, 最大尺寸, 应答通道)
-type RenderRequest = (
-    std::path::PathBuf,
-    u32,
-    u32,
-    std::sync::mpsc::Sender<Result<DynamicImage, PdfError>>,
-);
+/// 文档分析单页结果（原生文本 + 视觉体检）。
+#[derive(Debug, Clone)]
+pub struct NativePageAnalysis {
+    /// 1-based 物理页。
+    pub page_number: u32,
+    pub text: String,
+    pub metrics: NativeTextMetrics,
+    pub width: f32,
+    pub height: f32,
+    pub visual: VisualSignal,
+    pub label: Option<String>,
+}
+
+/// PDF 书签条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookmarkInfo {
+    pub title: String,
+    /// 1-based 物理页。
+    pub page_number: u32,
+    /// 0-based 层级深度。
+    pub level: u32,
+}
+
+/// 一次文档分析结果：逐页原生文本体检 + 书签。
+#[derive(Debug, Clone)]
+pub struct DocumentAnalysis {
+    pub page_count: u32,
+    pub pages: Vec<NativePageAnalysis>,
+    pub bookmarks: Vec<BookmarkInfo>,
+}
+
+/// 发往唯一 pdfium worker 线程的请求。
+///
+/// 原生文本/书签/视觉体检必须与渲染共用同一线程：pdfium 二次初始化会永久死锁。
+enum PdfWorkerRequest {
+    Render {
+        path: std::path::PathBuf,
+        page_num: u32,
+        max_dimension: u32,
+        reply: std::sync::mpsc::Sender<Result<DynamicImage, PdfError>>,
+    },
+    AnalyzeDocument {
+        path: std::path::PathBuf,
+        include_visual: bool,
+        reply: std::sync::mpsc::Sender<Result<DocumentAnalysis, PdfError>>,
+    },
+}
+
+/// 文档分析超时（秒）：大文档逐页原生文本 + 低分辨率视觉体检可能耗时较长。
+const ANALYZE_TIMEOUT_SECS: u64 = 600;
 
 /// 同一会话内连续 panic 达到该次数即熔断（pdfium 线程本地状态可能已不可信）
 const RENDER_PANIC_LIMIT: u32 = 2;
@@ -29,7 +74,7 @@ const RENDER_STUCK_MSG: &str = "PDF 渲染组件已无响应，请重启应用�
 
 /// 渲染线程实例：唯一持有 pdfium 绑定的线程 + 其健康状态
 struct RenderWorker {
-    tx: std::sync::mpsc::Sender<RenderRequest>,
+    tx: std::sync::mpsc::Sender<PdfWorkerRequest>,
     handle: std::thread::JoinHandle<()>,
     /// 本实例累计捕获的 panic 次数（线程内共享）
     #[allow(dead_code)]
@@ -85,6 +130,42 @@ pub enum PdfError {
 /// 注意: Pdfium 实例不在结构体中存储，因为 PdfiumLibraryBindings 不是 Send，
 /// 无法在多线程环境中共享。每次渲染时创建新的 Pdfium 实例。
 pub struct PdfService;
+
+/// 递归遍历书签树（深度来自 first_child 链，层级真实可信）。
+/// 限制最大深度与总条目数，防止畸形 PDF 的环形书签导致栈溢出。
+fn collect_bookmarks_dfs(
+    bookmark: &PdfBookmark<'_>,
+    level: u32,
+    page_count: u32,
+    out: &mut Vec<BookmarkInfo>,
+) {
+    if level >= 16 || out.len() >= 1000 {
+        return;
+    }
+    if let Some(title) = bookmark.title() {
+        let title = title.trim().to_string();
+        let page_number = bookmark
+            .destination()
+            .and_then(|dest| dest.page_index().ok())
+            .map(|idx| idx as u32 + 1);
+        if !title.is_empty() {
+            if let Some(page_number) = page_number {
+                if page_number >= 1 && page_number <= page_count {
+                    out.push(BookmarkInfo {
+                        title,
+                        page_number,
+                        level,
+                    });
+                }
+            }
+        }
+    }
+    let mut child = bookmark.first_child();
+    while let Some(node) = child {
+        collect_bookmarks_dfs(&node, level + 1, page_count, out);
+        child = node.next_sibling();
+    }
+}
 
 impl PdfService {
     pub fn new() -> Result<Self, PdfError> {
@@ -301,9 +382,14 @@ impl PdfService {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let mut delivered = false;
         for attempt in 1..=2 {
-            let sender = Self::render_sender()?;
+            let sender = Self::worker_sender()?;
             if sender
-                .send((pdf_path.to_path_buf(), page_num, max_dimension, reply_tx.clone()))
+                .send(PdfWorkerRequest::Render {
+                    path: pdf_path.to_path_buf(),
+                    page_num,
+                    max_dimension,
+                    reply: reply_tx.clone(),
+                })
                 .is_ok()
             {
                 delivered = true;
@@ -339,8 +425,71 @@ impl PdfService {
         }
     }
 
-    /// 取得可用的渲染线程发送端（必要时懒启动 / 重建已退出的线程）
-    fn render_sender() -> Result<std::sync::mpsc::Sender<RenderRequest>, PdfError> {
+    /// 文档级分析：逐页原生文本体检 + 书签 + 可选低分辨率视觉信号。
+    ///
+    /// 与页面渲染共用全进程唯一的 pdfium worker 线程，禁止另起线程 `Pdfium::new`。
+    pub fn analyze_document(
+        &self,
+        pdf_path: &Path,
+        include_visual: bool,
+    ) -> Result<DocumentAnalysis, PdfError> {
+        debug!("分析PDF文档: path={:?}, include_visual={}", pdf_path, include_visual);
+
+        if render_stuck().load(Ordering::SeqCst) {
+            return Err(PdfError::RenderError(RENDER_STUCK_MSG.to_string()));
+        }
+        if !pdf_path.exists() {
+            return Err(PdfError::OpenError(format!(
+                "文件不存在: {}",
+                pdf_path.display()
+            )));
+        }
+
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let mut delivered = false;
+        for attempt in 1..=2 {
+            let sender = Self::worker_sender()?;
+            if sender
+                .send(PdfWorkerRequest::AnalyzeDocument {
+                    path: pdf_path.to_path_buf(),
+                    include_visual,
+                    reply: reply_tx.clone(),
+                })
+                .is_ok()
+            {
+                delivered = true;
+                break;
+            }
+            warn!("文档分析请求发送失败（线程已退出），重建后重试: attempt={}", attempt);
+            Self::discard_dead_worker();
+        }
+        if !delivered {
+            return Err(PdfError::RenderError(
+                "PDF 渲染组件不可用，请重启应用后重试".to_string(),
+            ));
+        }
+
+        match reply_rx.recv_timeout(std::time::Duration::from_secs(ANALYZE_TIMEOUT_SECS)) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                error!("文档分析超时({}s): path={:?}", ANALYZE_TIMEOUT_SECS, pdf_path);
+                mark_render_stuck(&format!(
+                    "文档分析超时({}s)，path={:?}",
+                    ANALYZE_TIMEOUT_SECS, pdf_path
+                ));
+                Err(PdfError::RenderError(RENDER_STUCK_MSG.to_string()))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Self::discard_dead_worker();
+                Err(PdfError::RenderError(
+                    "渲染组件已重启，请重试文档分析".to_string(),
+                ))
+            }
+        }
+    }
+
+    /// 取得可用的 pdfium 工作线程发送端（必要时懒启动 / 重建已退出的线程）
+    fn worker_sender() -> Result<std::sync::mpsc::Sender<PdfWorkerRequest>, PdfError> {
         let mut slot = render_worker_slot()
             .lock()
             .map_err(|e| PdfError::RenderError(format!("渲染线程状态锁失败: {}", e)))?;
@@ -375,35 +524,76 @@ impl PdfService {
     /// 每个请求都在 `catch_unwind` 内执行：单页异常不会杀死线程（否则此后所有渲染
     /// 都会报"渲染线程已退出"直到重启）。
     fn spawn_render_worker() -> RenderWorker {
-        let (tx, rx) = std::sync::mpsc::channel::<RenderRequest>();
+        let (tx, rx) = std::sync::mpsc::channel::<PdfWorkerRequest>();
         let panics = std::sync::Arc::new(AtomicU32::new(0));
         let panics_worker = panics.clone();
         let handle = std::thread::Builder::new()
             .name("pdfium-render".to_string())
             .spawn(move || {
                 info!("pdfium 渲染线程启动（全进程唯一 FPDF_InitLibrary 绑定线程）");
-                while let Ok((path, page_num, max_dimension, reply)) = rx.recv() {
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        Self::render_on_worker_thread(&path, page_num, max_dimension)
-                    }));
-                    let result = match outcome {
-                        Ok(result) => result,
-                        Err(payload) => {
-                            let count = panics_worker.fetch_add(1, Ordering::SeqCst) + 1;
-                            error!(
-                                "渲染线程捕获异常（本会话第 {} 次）: page={}, path={:?}, detail={}",
-                                count, page_num, path,
-                                panic_detail(payload.as_ref())
-                            );
-                            if count >= RENDER_PANIC_LIMIT {
-                                mark_render_stuck("渲染组件连续异常");
-                            }
-                            Err(PdfError::RenderError(
-                                "该页渲染失败（内部异常），应用仍可继续使用其他页面".to_string(),
-                            ))
+                while let Ok(request) = rx.recv() {
+                    match request {
+                        PdfWorkerRequest::Render {
+                            path,
+                            page_num,
+                            max_dimension,
+                            reply,
+                        } => {
+                            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || Self::render_on_worker_thread(&path, page_num, max_dimension),
+                            ));
+                            let result = match outcome {
+                                Ok(result) => result,
+                                Err(payload) => {
+                                    let count = panics_worker.fetch_add(1, Ordering::SeqCst) + 1;
+                                    error!(
+                                        "渲染线程捕获异常（本会话第 {} 次）: page={}, path={:?}, detail={}",
+                                        count,
+                                        page_num,
+                                        path,
+                                        panic_detail(payload.as_ref())
+                                    );
+                                    if count >= RENDER_PANIC_LIMIT {
+                                        mark_render_stuck("渲染组件连续异常");
+                                    }
+                                    Err(PdfError::RenderError(
+                                        "该页渲染失败（内部异常），应用仍可继续使用其他页面"
+                                            .to_string(),
+                                    ))
+                                }
+                            };
+                            let _ = reply.send(result);
                         }
-                    };
-                    let _ = reply.send(result);
+                        PdfWorkerRequest::AnalyzeDocument {
+                            path,
+                            include_visual,
+                            reply,
+                        } => {
+                            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || Self::analyze_on_worker_thread(&path, include_visual),
+                            ));
+                            let result = match outcome {
+                                Ok(result) => result,
+                                Err(payload) => {
+                                    let count = panics_worker.fetch_add(1, Ordering::SeqCst) + 1;
+                                    error!(
+                                        "分析线程捕获异常（本会话第 {} 次）: path={:?}, detail={}",
+                                        count,
+                                        path,
+                                        panic_detail(payload.as_ref())
+                                    );
+                                    if count >= RENDER_PANIC_LIMIT {
+                                        mark_render_stuck("渲染组件连续异常");
+                                    }
+                                    Err(PdfError::TextError(
+                                        "文档分析失败（内部异常），应用仍可继续使用其他页面"
+                                            .to_string(),
+                                    ))
+                                }
+                            };
+                            let _ = reply.send(result);
+                        }
+                    }
                 }
                 warn!("pdfium 渲染线程退出：请求通道已关闭");
             })
@@ -518,6 +708,164 @@ impl PdfService {
 
         info!("页面渲染成功: page={}, size={}x{}", page_num, width, height);
         Ok(image::DynamicImage::ImageRgba8(buffer))
+    }
+
+    /// 分析线程内部实现（唯一允许绑定/使用 pdfium 的线程）。
+    fn analyze_on_worker_thread(
+        pdf_path: &Path,
+        include_visual: bool,
+    ) -> Result<DocumentAnalysis, PdfError> {
+        if !pdf_path.exists() {
+            return Err(PdfError::OpenError(format!(
+                "文件不存在: {}",
+                pdf_path.display()
+            )));
+        }
+        Self::with_pdfium(|pdfium| Self::analyze_with_pdfium(pdfium, pdf_path, include_visual))?
+    }
+
+    fn analyze_with_pdfium(
+        pdfium: &Pdfium,
+        pdf_path: &Path,
+        include_visual: bool,
+    ) -> Result<DocumentAnalysis, PdfError> {
+        let document = pdfium.load_pdf_from_file(pdf_path, None).map_err(|e| {
+            error!("分析PDF失败: {:?}, 错误: {}", pdf_path, e);
+            PdfError::OpenError(format!("无法加载PDF: {}", e))
+        })?;
+        let page_count = document.pages().len() as u32;
+
+        // 书签树：按 first_child / next_sibling 递归 DFS 计算真实层级。
+        // 注意不能沿 parent() 链逐级上溯：pdfium-render 的 parent() 只提供一层
+        // （返回对象的 parent 字段为 None），上溯会永远停在 level=1。
+        let mut bookmarks: Vec<BookmarkInfo> = Vec::new();
+        let mut cursor = document.bookmarks().root();
+        while let Some(top) = cursor {
+            collect_bookmarks_dfs(&top, 0, page_count, &mut bookmarks);
+            cursor = top.next_sibling();
+        }
+
+        let mut pages: Vec<NativePageAnalysis> = Vec::with_capacity(page_count as usize);
+        for idx in 0..page_count {
+            let page = document.pages().get(idx as u16).map_err(|e| {
+                error!("分析文档时获取页面失败: page={}, 错误={}", idx + 1, e);
+                PdfError::TextError(format!("无法获取页面 {}: {}", idx + 1, e))
+            })?;
+
+            let label = page.label().map(|s| s.to_string());
+            let width = page.width().value;
+            let height = page.height().value;
+
+            // 单页文本提取失败不中断整本：该页按无原生文本处理（后续可 OCR）。
+            let text = match page.text() {
+                Ok(t) => t.all(),
+                Err(e) => {
+                    warn!("提取页面原生文本失败，按扫描页处理: page={}, {}", idx + 1, e);
+                    String::new()
+                }
+            };
+            let metrics = analyze_native_text(&text);
+
+            // 低分辨率视觉体检只对“无可用原生文本”的页做，避免数字版白白多渲染。
+            let visual = if include_visual && !metrics.usable {
+                Self::measure_page_visual(&page, idx + 1)
+            } else {
+                VisualSignal::default()
+            };
+
+            pages.push(NativePageAnalysis {
+                page_number: idx + 1,
+                text,
+                metrics,
+                width,
+                height,
+                visual,
+                label,
+            });
+        }
+
+        info!(
+            "PDF 文档分析完成: pages={}, bookmarks={}, native_usable={}",
+            page_count,
+            bookmarks.len(),
+            pages.iter().filter(|p| p.metrics.usable).count()
+        );
+        Ok(DocumentAnalysis {
+            page_count,
+            pages,
+            bookmarks,
+        })
+    }
+
+    /// 以 320px 宽低分辨率渲染页面并统计红/黑像素占比。
+    /// 单页渲染失败不中断文档分析，返回零信号。
+    fn measure_page_visual(page: &PdfPage<'_>, page_number: u32) -> VisualSignal {
+        let config = PdfRenderConfig::new().set_target_width(320);
+        match page.render_with_config(&config) {
+            Ok(bitmap) => measure_visual_pixels(bitmap.as_raw_bytes()),
+            Err(e) => {
+                warn!("视觉体检渲染失败，忽略本页视觉信号: page={}, {}", page_number, e);
+                VisualSignal::default()
+            }
+        }
+    }
+}
+
+/// 从 RGBA/BGRA 原始像素估算红章与墨迹占比（兼容两种通道顺序）。
+fn measure_visual_pixels(pixels: &[u8]) -> VisualSignal {
+    let chunks = pixels.chunks_exact(4);
+    let total = chunks.len().max(1) as f32;
+    let mut red = 0usize;
+    let mut ink = 0usize;
+    for px in chunks {
+        let a = px[3];
+        if a == 0 {
+            continue;
+        }
+        let p0 = px[0] as f32;
+        let p1 = px[1] as f32;
+        let p2 = px[2] as f32;
+        let red_a = p0 > 140.0 && p0 > p1 * 1.35 && p0 > p2 * 1.35;
+        let red_b = p2 > 140.0 && p2 > p1 * 1.35 && p2 > p0 * 1.35;
+        if red_a || red_b {
+            red += 1;
+            continue;
+        }
+        let lum = 0.299 * p0 + 0.587 * p1 + 0.114 * p2;
+        if lum < 95.0 {
+            ink += 1;
+        }
+    }
+    VisualSignal {
+        red_ratio: red as f32 / total,
+        ink_ratio: ink as f32 / total,
+    }
+}
+
+#[cfg(test)]
+mod visual_tests {
+    use super::measure_visual_pixels;
+
+    #[test]
+    fn white_page_has_no_ink_or_red() {
+        let pixels = vec![255u8; 4 * 100];
+        let s = measure_visual_pixels(&pixels);
+        assert_eq!(s.ink_ratio, 0.0);
+        assert_eq!(s.red_ratio, 0.0);
+    }
+
+    #[test]
+    fn red_seal_pixels_are_detected_in_rgba_and_bgra() {
+        let mut rgba = vec![255u8; 4 * 100];
+        rgba[0] = 200;
+        rgba[1] = 30;
+        rgba[2] = 30;
+        let mut bgra = vec![255u8; 4 * 100];
+        bgra[0] = 30;
+        bgra[1] = 30;
+        bgra[2] = 200;
+        assert!(measure_visual_pixels(&rgba).red_ratio > 0.0);
+        assert!(measure_visual_pixels(&bgra).red_ratio > 0.0);
     }
 }
 

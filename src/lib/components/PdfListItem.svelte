@@ -1,11 +1,10 @@
 <script lang="ts">
   import type { PdfInfo } from '../api';
-  import type { OcrProgress } from '../stores';
 
   export let pdf: PdfInfo;
   export let active: boolean = false;
   export let queuePosition: number | null = null;
-  export let progress: OcrProgress | undefined = undefined;
+  export let progress: { current: number; total: number; status: string } | undefined = undefined;
   export let selectable: boolean = false;
   export let checked: boolean = false;
   export let onToggle: (id: number) => void = () => {};
@@ -13,6 +12,22 @@
   export let onStartOcr: (id: number, force?: boolean) => void;
   export let onCancel: (id: number) => void;
   export let onDelete: (id: number) => void;
+  export let onShowMap: (id: number) => void = () => {};
+
+  function getIndexStateText(state?: string, indexed: number = 0, total: number = 0): string {
+    switch (state) {
+      case 'analyzing': return '分析中';
+      case 'key_pages_processing': return '关键页处理中';
+      case 'full_processing': return '处理中';
+      case 'key_pages_ready': return `关键页 ${indexed}/${total}`;
+      case 'full_ready': return `可搜 ${indexed}/${total}`;
+      case 'partial_error': return `部分完成 ${indexed}/${total}`;
+      case 'cancelled': return '已取消';
+      default: return '';
+    }
+  }
+
+  $: indexLabel = getIndexStateText(pdf.index_state, pdf.indexed_pages ?? 0, pdf.page_count);
 
   function getStatusText(status: string): string {
     switch (status) {
@@ -57,14 +72,15 @@
     <span class="status-indicator status-{pdf.status}">
       <span class="status-dot"></span>
       <span class="status-text">
-        {getStatusText(pdf.status)}
-        {#if progress && progress.status === 'processing'}
+        {indexLabel || getStatusText(pdf.status)}
+        {#if progress && (progress.status === 'processing' || progress.status === 'analyzing')}
           ({progress.current}/{progress.total})
         {/if}
       </span>
     </span>
   </div>
   <div class="actions">
+    <button class="map-btn" on:click|stopPropagation={() => onShowMap(pdf.id)} title="查看关键页地图">地图</button>
     <!-- pending 且不在队列中：显示 OCR 按钮 -->
     {#if pdf.status === 'pending' && queuePosition === null}
       <button class="ocr-btn" on:click|stopPropagation={() => onStartOcr(pdf.id)}>OCR</button>
@@ -206,6 +222,21 @@
 
   .ocr-btn.re-ocr {
     background: var(--accent, #3b82f6);
+  }
+
+  .map-btn {
+    padding: 4px 6px;
+    background: var(--bg-tertiary, #f5f7f9);
+    color: var(--text-secondary, #6b7280);
+    border: 1px solid var(--border, #e5e7eb);
+    border-radius: 4px;
+    font-size: 10px;
+    cursor: pointer;
+  }
+
+  .map-btn:hover {
+    border-color: var(--accent, #3b82f6);
+    color: var(--accent, #3b82f6);
   }
 
   .ocr-btn.re-ocr:hover {

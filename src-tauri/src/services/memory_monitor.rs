@@ -182,6 +182,18 @@ mod tests {
     }
 
     #[test]
+    fn test_estimate_task_memory_follows_selected_pages() {
+        let model_only = get_model_memory(&ModelType::Mobile);
+        let one = estimate_task_memory(1, 2000, &ModelType::Mobile);
+        let two = estimate_task_memory(2, 2000, &ModelType::Mobile);
+        let full = estimate_task_memory(500, 2000, &ModelType::Mobile);
+        assert_eq!(estimate_task_memory(0, 2000, &ModelType::Mobile), model_only);
+        assert_eq!(one, model_only + estimate_page_memory(2000));
+        assert_eq!(two, one, "峰值固定 2 页图像，不应随总页数增长");
+        assert_eq!(full, two, "大文档估算不高于 2 页峰值，关键页模式无需按总页数放大");
+    }
+
+    #[test]
     fn test_can_start_task() {
         // 请求 1MB 内存应该总是可以
         assert!(can_start_task(1024 * 1024));

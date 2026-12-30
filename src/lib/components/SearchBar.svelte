@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { searchQuery, searchResults, isLoading, showSearchResults, searchMode, filenameSearchResults, pageHighlight, searchRevision } from '../stores';
-  import { search, searchFilename } from '../api';
+  import { searchQuery, searchResults, isLoading, showSearchResults, searchMode, filenameSearchResults, pageHighlight, searchRevision, searchCoverageNotice } from '../stores';
+  import { searchWithExpansion, searchFilename } from '../api';
 
   async function handleSearch() {
     if ($searchQuery.trim()) {
@@ -9,11 +9,14 @@
       pageHighlight.set(null);
       try {
         if ($searchMode === 'content') {
-          searchResults.set(await search($searchQuery.trim()));
+          const resp = await searchWithExpansion($searchQuery.trim());
+          searchResults.set(resp.results);
+          searchCoverageNotice.set(resp.coverage_notice);
           filenameSearchResults.set([]);
         } else {
           filenameSearchResults.set(await searchFilename($searchQuery.trim()));
           searchResults.set([]);
+          searchCoverageNotice.set(null);
         }
         showSearchResults.set(true);
         // 通知结果面板：有新一次搜索（即使条数与上次相同也要重新定位第一个命中）
@@ -37,6 +40,7 @@
     searchQuery.set('');
     searchResults.set([]);
     filenameSearchResults.set([]);
+    searchCoverageNotice.set(null);
     showSearchResults.set(false);
     pageHighlight.set(null);
   }

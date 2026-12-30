@@ -5,6 +5,7 @@
   import SearchResults from './SearchResults.svelte';
   import PdfViewer from './PdfViewer.svelte';
   import SettingsDialog from './SettingsDialog.svelte';
+  import KeyPageMapDialog from './KeyPageMapDialog.svelte';
   import { selectedPdfPath, selectedPdfPageCount } from '../stores';
 
   // 面板宽度状态
@@ -82,6 +83,9 @@
 
 <!-- 统一设置弹窗（全局，开关由 showSettings store 驱动） -->
 <SettingsDialog />
+
+<!-- 关键页地图弹窗（覆盖度 / 关键页标记 / 按需补扫） -->
+<KeyPageMapDialog />
 
 <style>
   :global(*) {

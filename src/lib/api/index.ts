@@ -17,6 +17,14 @@ export interface PdfInfo {
   pdf_type: 'text' | 'scanned' | 'mixed';
   status: 'pending' | 'processing' | 'done' | 'error';
   progress?: number;
+  /** 索引模式：full / key_page */
+  index_mode?: string;
+  /** 索引状态：not_started / analyzing / key_pages_ready / full_ready / partial_error / cancelled ... */
+  index_state?: string;
+  /** 可搜索页数 */
+  indexed_pages?: number;
+  /** 关键页数 */
+  key_pages?: number;
 }
 
 export interface PdfDetail {
@@ -125,6 +133,125 @@ export async function getPdfDetail(pdfId: number): Promise<PdfDetail> {
 // Search API
 export async function search(query: string, folderId?: number): Promise<SearchResult[]> {
   return invoke('search', { query, folderId });
+}
+
+/** 覆盖度汇总（关键页优先索引） */
+export interface IndexCoverage {
+  pdf_id: number;
+  filename: string;
+  page_count: number;
+  index_mode: string;
+  index_state: string;
+  analysis_version: number;
+  total_pages: number;
+  indexed_pages: number;
+  native_pages: number;
+  ocr_pages: number;
+  skipped_pages: number;
+  pending_scan_pages: number;
+  needs_review_pages: number;
+  unindexed_pages: number;
+  key_pages: number;
+  searchable_percent: number;
+  ocr_coverage_percent: number;
+  notice: string | null;
+}
+
+export interface IndexProgress {
+  pdf_id: number;
+  phase: string;
+  current: number;
+  total: number;
+  processed_pages: number;
+  total_pages: number;
+  status: string;
+  message: string | null;
+}
+
+export interface KeyPageInfo {
+  page_number: number;
+  role: string;
+  key_score: number;
+  reasons: string[];
+  is_key: boolean;
+  coverage_state: string;
+  text_source: string;
+  section_path: string | null;
+  printed_page: number | null;
+  char_count: number;
+  preview: string | null;
+}
+
+export interface DocNodeInfo {
+  id: number;
+  parent_id: number | null;
+  node_type: string;
+  title: string;
+  level: number;
+  page_start: number | null;
+  page_end: number | null;
+  printed_page_start: number | null;
+}
+
+export interface KeyPageMap {
+  pdf_id: number;
+  filename: string;
+  page_count: number;
+  index_mode: string;
+  index_state: string;
+  coverage: IndexCoverage;
+  pages: KeyPageInfo[];
+  nodes: DocNodeInfo[];
+}
+
+export interface SupplementPage {
+  pdf_id: number;
+  page_number: number;
+}
+
+export interface ExpandedSearchResponse {
+  results: SearchResult[];
+  pending_scan_pages: SupplementPage[];
+  scan_started: boolean;
+  expanded_terms: string[];
+  coverage_notice: string | null;
+}
+
+/** 启动关键页优先索引（异步，进度通过 index-progress 事件推送） */
+export async function startIndex(
+  pdfId: number,
+  mode: 'auto' | 'key_page' | 'full' = 'auto',
+  force: boolean = false
+): Promise<void> {
+  return invoke('start_index', { pdfId, mode, force });
+}
+
+export async function getIndexCoverage(pdfId: number): Promise<IndexCoverage> {
+  return invoke('get_index_coverage', { pdfId });
+}
+
+export async function getKeyPageMap(pdfId: number): Promise<KeyPageMap> {
+  return invoke('get_key_page_map', { pdfId });
+}
+
+export async function setPageKey(pdfId: number, pageNumber: number, isKey: boolean): Promise<void> {
+  return invoke('set_page_key', { pdfId, pageNumber, isKey });
+}
+
+export async function ocrPage(pdfId: number, pageNumber: number): Promise<void> {
+  return invoke('ocr_page', { pdfId, pageNumber });
+}
+
+export async function cancelIndexJob(pdfId: number): Promise<boolean> {
+  return invoke('cancel_index_job', { pdfId });
+}
+
+export async function searchWithExpansion(
+  query: string,
+  folderId?: number,
+  pdfId?: number
+): Promise<ExpandedSearchResponse> {
+  return invoke('search_with_expansion', { query, folderId, pdfId });
 }
 
 export async function searchFilename(query: string, folderId?: number): Promise<PdfInfo[]> {

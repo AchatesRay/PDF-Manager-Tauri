@@ -22,6 +22,12 @@ fn row_to_pdf_info(row: &rusqlite::Row) -> rusqlite::Result<PdfInfo> {
         pdf_type: pdf_type_str.parse().unwrap_or(PdfType::Scanned),
         status: status_str.parse().unwrap_or(PdfStatus::Pending),
         progress: None,
+        index_mode: row.get::<_, Option<String>>(6)?.unwrap_or_else(|| "full".to_string()),
+        index_state: row
+            .get::<_, Option<String>>(7)?
+            .unwrap_or_else(|| "not_started".to_string()),
+        indexed_pages: row.get::<_, Option<i32>>(8)?.unwrap_or(0),
+        key_pages: row.get::<_, Option<i32>>(9)?.unwrap_or(0),
     })
 }
 
@@ -293,6 +299,10 @@ pub(crate) fn add_pdf_impl(
         pdf_type,
         status: PdfStatus::Pending,
         progress: Some(0.0),
+        index_mode: "full".to_string(),
+        index_state: "not_started".to_string(),
+        indexed_pages: 0,
+        key_pages: 0,
     })
 }
 
@@ -322,8 +332,8 @@ pub fn get_pdf_list(
     })?;
 
     let sql = match folder_id {
-        Some(_) => "SELECT id, folder_id, filename, page_count, pdf_type, status FROM pdfs WHERE folder_id = ?1 ORDER BY created_at DESC",
-        None => "SELECT id, folder_id, filename, page_count, pdf_type, status FROM pdfs ORDER BY created_at DESC",
+        Some(_) => "SELECT id, folder_id, filename, page_count, pdf_type, status, index_mode, index_state, indexed_pages, key_pages FROM pdfs WHERE folder_id = ?1 ORDER BY created_at DESC",
+        None => "SELECT id, folder_id, filename, page_count, pdf_type, status, index_mode, index_state, indexed_pages, key_pages FROM pdfs ORDER BY created_at DESC",
     };
 
     let mut stmt = conn.prepare(sql).map_err(|e| {

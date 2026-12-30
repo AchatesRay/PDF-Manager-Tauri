@@ -1,7 +1,15 @@
+pub mod chunk_service;
+pub mod contract_roles;
+pub mod index_job;
 pub mod memory_monitor;
 pub mod model_manager;
+pub mod native_text;
 pub mod ocr_service;
+pub mod page_selector;
 pub mod pdf_service;
+pub mod query_expander;
 pub mod search_service;
+pub mod structure_builder;
 pub mod task_queue;
 pub mod text_postprocess;
+pub mod toc_parser;

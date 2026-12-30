@@ -102,6 +102,16 @@ pub struct PdfInfo {
     pub pdf_type: PdfType,
     pub status: PdfStatus,
     pub progress: Option<f32>,
+    /// 关键页优先索引（schema v7）：full / key_page
+    #[serde(default)]
+    pub index_mode: String,
+    /// not_started / key_pages_ready / full_ready / partial_error ...
+    #[serde(default)]
+    pub index_state: String,
+    #[serde(default)]
+    pub indexed_pages: i32,
+    #[serde(default)]
+    pub key_pages: i32,
 }
 
 #[cfg(test)]
@@ -170,6 +180,10 @@ mod tests {
             pdf_type: PdfType::Text,
             status: PdfStatus::Done,
             progress: Some(1.0),
+            index_mode: "full".to_string(),
+            index_state: "full_ready".to_string(),
+            indexed_pages: 10,
+            key_pages: 0,
         };
 
         let json = serde_json::to_string(&info).unwrap();

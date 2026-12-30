@@ -1,5 +1,5 @@
 import { writable, derived } from 'svelte/store';
-import type { Folder, PdfInfo, SearchResult, OcrStatus, DownloadProgress, QueueStatus, MatchRect } from '../api';
+import type { Folder, PdfInfo, SearchResult, OcrStatus, DownloadProgress, QueueStatus, MatchRect, IndexProgress } from '../api';
 
 export const selectedFolderId = writable<number | null>(null);
 export const folders = writable<Folder[]>([]);
@@ -46,6 +46,18 @@ export interface OcrProgress {
   status: string;
 }
 export const ocrProgress = writable<Map<number, OcrProgress>>(new Map());
+
+// 关键页优先索引进度（index-progress 事件）
+export const indexProgress = writable<Map<number, IndexProgress>>(new Map());
+// 索引状态/覆盖度变化计数：关键页地图等视图据此刷新
+export const indexRevision = writable(0);
+
+// 关键页地图弹窗
+export const showKeyPageMap = writable(false);
+export const keyPageMapPdfId = writable<number | null>(null);
+
+// 搜索覆盖度提示（未扫页导致的漏检风险）
+export const searchCoverageNotice = writable<string | null>(null);
 
 // OCR 任务队列
 export const ocrQueue = writable<QueueStatus>({ current: null, pending: [] });

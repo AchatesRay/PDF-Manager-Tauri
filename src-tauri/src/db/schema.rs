@@ -21,6 +21,13 @@ CREATE TABLE IF NOT EXISTS pdfs (
     page_count INTEGER DEFAULT 0,
     pdf_type TEXT CHECK(pdf_type IN ('text', 'scanned', 'mixed')) DEFAULT 'scanned',
     status TEXT CHECK(status IN ('pending', 'processing', 'done', 'error')) DEFAULT 'pending',
+    -- 关键页优先索引（schema v7）：full = 全量；key_page = 关键页优先
+    index_mode TEXT DEFAULT 'full',
+    -- not_started / analyzing / key_pages_processing / key_pages_ready / full_processing / full_ready / partial_error / cancelled
+    index_state TEXT DEFAULT 'not_started',
+    indexed_pages INTEGER DEFAULT 0,
+    key_pages INTEGER DEFAULT 0,
+    analysis_version INTEGER DEFAULT 0,
     error_message TEXT,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -37,6 +44,22 @@ CREATE TABLE IF NOT EXISTS pdf_pages (
     -- 本次识别中因置信度不足未收录的行数（0 = 没有丢弃；老数据为 NULL 视作未知）
     ocr_low_conf INTEGER DEFAULT 0,
     thumbnail_path TEXT,
+    -- 文本来源：none / native / ocr
+    text_source TEXT DEFAULT 'none',
+    -- 页面角色：cover / toc / body / signature / attachment / appendix / unknown
+    page_role TEXT,
+    -- 是否被判定/标记为关键页（0/1）
+    is_key INTEGER DEFAULT 0,
+    key_score REAL DEFAULT 0,
+    -- JSON 数组：命中的关键页原因（role / bookmark / toc / amount / manual ...）
+    key_reasons TEXT,
+    -- 覆盖度：unindexed / native / ocr / skipped / pending_scan / needs_review
+    coverage_state TEXT DEFAULT 'unindexed',
+    coverage_note TEXT,
+    section_path TEXT,
+    content_hash TEXT,
+    pipeline_version INTEGER DEFAULT 0,
+    printed_page INTEGER,
     FOREIGN KEY (pdf_id) REFERENCES pdfs(id) ON DELETE CASCADE
 );
 
@@ -54,10 +77,77 @@ CREATE TABLE IF NOT EXISTS ocr_queue (
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
+-- 文档结构树（Phase 2）：目录/书签/标题解析结果
+CREATE TABLE IF NOT EXISTS doc_nodes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pdf_id INTEGER NOT NULL,
+    parent_id INTEGER,
+    node_type TEXT NOT NULL DEFAULT 'section',
+    title TEXT NOT NULL,
+    level INTEGER DEFAULT 0,
+    page_start INTEGER,
+    page_end INTEGER,
+    printed_page_start INTEGER,
+    printed_page_end INTEGER,
+    anchor_text TEXT,
+    order_index INTEGER DEFAULT 0,
+    FOREIGN KEY (pdf_id) REFERENCES pdfs(id) ON DELETE CASCADE,
+    FOREIGN KEY (parent_id) REFERENCES doc_nodes(id) ON DELETE CASCADE
+);
+
+-- 条款级父子分块（Phase 2）
+CREATE TABLE IF NOT EXISTS doc_chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pdf_id INTEGER NOT NULL,
+    node_id INTEGER,
+    parent_chunk_id INTEGER,
+    chunk_type TEXT NOT NULL CHECK(chunk_type IN ('parent', 'child')),
+    page_start INTEGER NOT NULL,
+    page_end INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    token_count INTEGER DEFAULT 0,
+    role TEXT,
+    section_path TEXT,
+    content_hash TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (pdf_id) REFERENCES pdfs(id) ON DELETE CASCADE,
+    FOREIGN KEY (node_id) REFERENCES doc_nodes(id) ON DELETE SET NULL
+);
+
+-- 索引/补扫作业（Phase 1/2）
+CREATE TABLE IF NOT EXISTS analysis_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pdf_id INTEGER NOT NULL,
+    job_type TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    mode TEXT,
+    total_pages INTEGER DEFAULT 0,
+    done_pages INTEGER DEFAULT 0,
+    error_message TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (pdf_id) REFERENCES pdfs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS analysis_job_pages (
+    job_id INTEGER NOT NULL,
+    page_number INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error_message TEXT,
+    PRIMARY KEY (job_id, page_number),
+    FOREIGN KEY (job_id) REFERENCES analysis_jobs(id) ON DELETE CASCADE
+);
+
 -- 索引
 CREATE INDEX IF NOT EXISTS idx_pdfs_folder ON pdfs(folder_id);
 CREATE INDEX IF NOT EXISTS idx_pdfs_status ON pdfs(status);
+CREATE INDEX IF NOT EXISTS idx_pdfs_index_state ON pdfs(index_state);
 CREATE INDEX IF NOT EXISTS idx_pages_pdf ON pdf_pages(pdf_id);
+CREATE INDEX IF NOT EXISTS idx_pages_coverage ON pdf_pages(coverage_state);
+CREATE INDEX IF NOT EXISTS idx_doc_nodes_pdf ON doc_nodes(pdf_id);
+CREATE INDEX IF NOT EXISTS idx_doc_chunks_pdf ON doc_chunks(pdf_id);
+CREATE INDEX IF NOT EXISTS idx_doc_chunks_type ON doc_chunks(chunk_type);
+CREATE INDEX IF NOT EXISTS idx_analysis_jobs_pdf ON analysis_jobs(pdf_id);
 "#;
 
 pub const MIGRATIONS: &[&str] = &[
@@ -70,4 +160,22 @@ pub const MIGRATIONS: &[&str] = &[
     // 低置信丢弃行数（2026-10-19）：让「识别时被静默丢弃的文字」可被界面提示。
     // 老数据为 NULL：前端按「未知」处理，不误报「丢字」。
     "ALTER TABLE pdf_pages ADD COLUMN ocr_low_conf INTEGER DEFAULT 0",
+    // ===== schema v7：关键页优先索引（2026-12-30）=====
+    // 新表由 SCHEMA 的 CREATE TABLE IF NOT EXISTS 保证；老库需要补列。
+    "ALTER TABLE pdfs ADD COLUMN index_mode TEXT DEFAULT 'full'",
+    "ALTER TABLE pdfs ADD COLUMN index_state TEXT DEFAULT 'not_started'",
+    "ALTER TABLE pdfs ADD COLUMN indexed_pages INTEGER DEFAULT 0",
+    "ALTER TABLE pdfs ADD COLUMN key_pages INTEGER DEFAULT 0",
+    "ALTER TABLE pdfs ADD COLUMN analysis_version INTEGER DEFAULT 0",
+    "ALTER TABLE pdf_pages ADD COLUMN text_source TEXT DEFAULT 'none'",
+    "ALTER TABLE pdf_pages ADD COLUMN page_role TEXT",
+    "ALTER TABLE pdf_pages ADD COLUMN is_key INTEGER DEFAULT 0",
+    "ALTER TABLE pdf_pages ADD COLUMN key_score REAL DEFAULT 0",
+    "ALTER TABLE pdf_pages ADD COLUMN key_reasons TEXT",
+    "ALTER TABLE pdf_pages ADD COLUMN coverage_state TEXT DEFAULT 'unindexed'",
+    "ALTER TABLE pdf_pages ADD COLUMN coverage_note TEXT",
+    "ALTER TABLE pdf_pages ADD COLUMN section_path TEXT",
+    "ALTER TABLE pdf_pages ADD COLUMN content_hash TEXT",
+    "ALTER TABLE pdf_pages ADD COLUMN pipeline_version INTEGER DEFAULT 0",
+    "ALTER TABLE pdf_pages ADD COLUMN printed_page INTEGER",
 ];

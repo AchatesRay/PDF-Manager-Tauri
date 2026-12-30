@@ -262,3 +262,76 @@ fn test_folder_hierarchy() {
 
     assert_eq!(child_parent, parent_id);
 }
+/// schema v7：关键页优先索引新增列、新表与索引必须齐全（结构门禁）
+#[test]
+fn test_schema_v7_selective_index_structure() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(super::SCHEMA).unwrap();
+
+    for table in ["doc_nodes", "doc_chunks", "analysis_jobs", "analysis_job_pages"] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                params![table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "缺少表 {}", table);
+    }
+
+    let pdf_cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(pdfs)")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .collect();
+    for col in ["index_mode", "index_state", "indexed_pages", "key_pages", "analysis_version"] {
+        assert!(pdf_cols.iter().any(|c| c == col), "pdfs 缺少列 {}", col);
+    }
+
+    let page_cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(pdf_pages)")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .collect();
+    for col in [
+        "text_source",
+        "page_role",
+        "is_key",
+        "key_score",
+        "key_reasons",
+        "coverage_state",
+        "coverage_note",
+        "section_path",
+        "content_hash",
+        "pipeline_version",
+        "printed_page",
+    ] {
+        assert!(page_cols.iter().any(|c| c == col), "pdf_pages 缺少列 {}", col);
+    }
+
+    // 约束回归：ocr_status 仍只允许 pending/processing/done/error 语义值，
+    // 跳过页不得写成 done；coverage_state 独立表达跳过语义。
+    assert!(conn
+        .execute(
+            "INSERT INTO pdfs (id, filename, storage_path, page_count) VALUES (1, 'a.pdf', '/x', 2)",
+            [],
+        )
+        .is_ok());
+    assert!(conn
+        .execute(
+            "INSERT INTO pdf_pages (pdf_id, page_number, ocr_status, coverage_state)
+             VALUES (1, 1, 'pending', 'skipped')",
+            [],
+        )
+        .is_ok());
+    assert!(conn
+        .execute(
+            "INSERT INTO pdf_pages (pdf_id, page_number, ocr_status) VALUES (1, 2, 'skipped')",
+            [],
+        )
+        .is_err());
+}

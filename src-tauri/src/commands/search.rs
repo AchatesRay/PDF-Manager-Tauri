@@ -252,8 +252,8 @@ pub fn search_filename(
     debug!("搜索模式: {}", search_pattern);
 
     let sql = match folder_id {
-        Some(_) => "SELECT id, folder_id, filename, page_count, pdf_type, status FROM pdfs WHERE filename LIKE ?1 AND folder_id = ?2 ORDER BY created_at DESC",
-        None => "SELECT id, folder_id, filename, page_count, pdf_type, status FROM pdfs WHERE filename LIKE ?1 ORDER BY created_at DESC",
+        Some(_) => "SELECT id, folder_id, filename, page_count, pdf_type, status, index_mode, index_state, indexed_pages, key_pages FROM pdfs WHERE filename LIKE ?1 AND folder_id = ?2 ORDER BY created_at DESC",
+        None => "SELECT id, folder_id, filename, page_count, pdf_type, status, index_mode, index_state, indexed_pages, key_pages FROM pdfs WHERE filename LIKE ?1 ORDER BY created_at DESC",
     };
 
     let mut stmt = match conn.prepare(sql) {
@@ -275,6 +275,12 @@ pub fn search_filename(
             pdf_type: pdf_type_str.parse().unwrap_or(PdfType::Scanned),
             status: status_str.parse().unwrap_or(PdfStatus::Pending),
             progress: None,
+            index_mode: row.get::<_, Option<String>>(6)?.unwrap_or_else(|| "full".to_string()),
+            index_state: row
+                .get::<_, Option<String>>(7)?
+                .unwrap_or_else(|| "not_started".to_string()),
+            indexed_pages: row.get::<_, Option<i32>>(8)?.unwrap_or(0),
+            key_pages: row.get::<_, Option<i32>>(9)?.unwrap_or(0),
         })
     }
 

@@ -200,6 +200,34 @@ pub fn run() {
             };
             app.manage(std::sync::Mutex::new(task_queue));
 
+            // 关键页优先索引：进程内防重入 + 协作式取消 + 补扫去重（Phase 1/2）
+            app.manage(services::index_job::IndexRuntime::new());
+
+            // 重启恢复（Phase 1/3）：页级结果已落库，中断的索引任务自动续跑
+            let interrupted_index_jobs = {
+                let db_state = app.state::<std::sync::Mutex<rusqlite::Connection>>();
+                match db_state.lock() {
+                    Ok(conn) => commands::index::collect_interrupted_index_jobs(&conn),
+                    Err(e) => {
+                        warn!("收集中断索引任务失败: {}", e);
+                        Vec::new()
+                    }
+                }
+            };
+            if !interrupted_index_jobs.is_empty() {
+                info!(
+                    "检测到中断的索引任务，后台自动续跑: {} 个",
+                    interrupted_index_jobs.len()
+                );
+                let resume_index_handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    commands::index::resume_interrupted_index_jobs(
+                        resume_index_handle,
+                        interrupted_index_jobs,
+                    );
+                });
+            }
+
             if !restored_ids.is_empty() {
                 info!("检测到持久化 OCR 队列，后台自动续跑: {:?}", restored_ids);
                 let resume_handle = app.handle().clone();
@@ -237,6 +265,13 @@ pub fn run() {
             commands::ocr::download_ocr_models,
             commands::ocr::cancel_ocr_download,
             commands::ocr::start_ocr,
+            commands::index::start_index,
+            commands::index::get_index_coverage,
+            commands::index::get_key_page_map,
+            commands::index::set_page_key,
+            commands::index::ocr_page,
+            commands::index::search_with_expansion,
+            commands::index::cancel_index_job,
             commands::ocr::get_ocr_queue_status,
             commands::ocr::cancel_ocr_task,
             commands::ocr::get_memory_info,

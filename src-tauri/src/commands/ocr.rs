@@ -1,4 +1,5 @@
 use crate::db::{Db, get_setting, SETTING_OCR_MAX_IMAGE_DIMENSION, SETTING_OCR_PREPROCESS_MODE};
+use crate::services::chunk_service::content_hash;
 use crate::services::memory_monitor::{can_start_task, estimate_task_memory, get_system_memory_info, MemoryInfo};
 use crate::services::model_manager::{DownloadGuide, ModelManager, ModelType};
 use crate::services::ocr_service::{OcrService, PreprocessMode};
@@ -1104,16 +1105,49 @@ fn process_page(
         format!("数据库锁定失败: {}", e)
     })?;
 
-    conn.execute(
-        "INSERT OR REPLACE INTO pdf_pages
-             (pdf_id, page_number, ocr_text, ocr_status, ocr_regions, ocr_low_conf)
-         VALUES (?1, ?2, ?3, 'done', ?4, ?5)",
-        rusqlite::params![pdf_id, page_num, text, regions_json, low_conf_dropped as i64],
-    )
-    .map_err(|e| {
-        error!("保存OCR结果失败: page={}, 错误: {}", page_num, e);
-        format!("保存结果失败: {}", e)
-    })?;
+    // 写入 OCR 文本并同步覆盖度（schema v7）：更新优先，保留已有角色/关键页字段；
+    // 无既有行时再插入，避免依赖唯一索引（旧库/测试库可能尚未建唯一索引）。
+    let text_hash = content_hash(&text);
+    let affected = conn
+        .execute(
+            "UPDATE pdf_pages
+             SET ocr_text = ?1, ocr_status = 'done', ocr_regions = ?2, ocr_low_conf = ?3,
+                 text_source = 'ocr', coverage_state = 'ocr', coverage_note = NULL,
+                 content_hash = ?4, pipeline_version = 7
+             WHERE pdf_id = ?5 AND page_number = ?6",
+            rusqlite::params![
+                text.as_str(),
+                regions_json.as_str(),
+                low_conf_dropped as i64,
+                text_hash.as_str(),
+                pdf_id,
+                page_num
+            ],
+        )
+        .map_err(|e| {
+            error!("保存OCR结果失败: page={}, 错误: {}", page_num, e);
+            format!("保存结果失败: {}", e)
+        })?;
+    if affected == 0 {
+        conn.execute(
+            "INSERT INTO pdf_pages
+                 (pdf_id, page_number, ocr_text, ocr_status, ocr_regions, ocr_low_conf,
+                  text_source, coverage_state, content_hash, pipeline_version)
+             VALUES (?1, ?2, ?3, 'done', ?4, ?5, 'ocr', 'ocr', ?6, 7)",
+            rusqlite::params![
+                pdf_id,
+                page_num,
+                text.as_str(),
+                regions_json.as_str(),
+                low_conf_dropped as i64,
+                text_hash.as_str()
+            ],
+        )
+        .map_err(|e| {
+            error!("写入OCR结果失败: page={}, 错误: {}", page_num, e);
+            format!("保存结果失败: {}", e)
+        })?;
+    }
 
     // 获取 page_id
     let page_id: i64 = conn.query_row(

@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { pdfList, selectedPdfId, selectedFolderId, isLoading, selectedPdfPath, selectedPdfPageCount, ocrProgress, folders, ocrModelStatus, ocrQueue, searchResults, filenameSearchResults, pageHighlight, revealPdfId } from '../stores';
-  import { getPdfList, addPdf, deletePdf, getPdfDetail, startOcr, getOcrStatus, getOcrQueueStatus, cancelOcrTask, movePdfs, getFolders, importPdfFolder } from '../api';
-  import type { FolderImportProgress } from '../api';
+  import { pdfList, selectedPdfId, selectedFolderId, isLoading, selectedPdfPath, selectedPdfPageCount, ocrProgress, indexProgress, indexRevision, folders, ocrModelStatus, ocrQueue, searchResults, filenameSearchResults, pageHighlight, revealPdfId, showKeyPageMap, keyPageMapPdfId } from '../stores';
+  import { getPdfList, addPdf, deletePdf, getPdfDetail, startIndex, getOcrStatus, getOcrQueueStatus, cancelOcrTask, cancelIndexJob, movePdfs, getFolders, importPdfFolder } from '../api';
+  import type { FolderImportProgress, IndexProgress } from '../api';
   import { onMount, tick } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { open, message } from '@tauri-apps/plugin-dialog';
@@ -81,6 +81,7 @@
     let unlistenProgress: (() => void) | null = null;
     let unlistenQueued: (() => void) | null = null;
     let unlistenImport: (() => void) | null = null;
+    let unlistenIndex: (() => void) | null = null;
 
     // 每个 pdf 上一次已知状态，用于检测转换以触发列表/队列刷新
     const lastStatus = new Map<number, string>();
@@ -118,6 +119,36 @@
       }
     }).then(unlisten => unlistenProgress = unlisten);
 
+    // 监听关键页优先索引进度（事件驱动，无轮询）
+    listen<IndexProgress>('index-progress', (event) => {
+      const progress = event.payload;
+      indexProgress.update(map => {
+        const old = map.get(progress.pdf_id);
+        if (
+          old &&
+          old.phase === progress.phase &&
+          old.current === progress.current &&
+          old.total === progress.total &&
+          old.status === progress.status &&
+          old.processed_pages === progress.processed_pages
+        ) {
+          return map;
+        }
+        const next = new Map(map);
+        next.set(progress.pdf_id, progress);
+        return next;
+      });
+      indexRevision.update(n => n + 1);
+      if (
+        progress.status === 'done' ||
+        progress.status === 'error' ||
+        progress.status === 'cancelled' ||
+        progress.phase === 'partial_error'
+      ) {
+        loadPdfs();
+      }
+    }).then(unlisten => unlistenIndex = unlisten);
+
     // 监听排队事件
     listen<{ pdf_id: number; position: number }>('ocr-queued', (event) => {
       console.log('OCR 任务已排队:', event.payload);
@@ -133,6 +164,7 @@
       unlistenProgress?.();
       unlistenQueued?.();
       unlistenImport?.();
+      unlistenIndex?.();
     };
   });
 
@@ -327,7 +359,7 @@
         continue;
       }
       try {
-        await startOcr(id, pdf.status !== 'pending');
+        await startIndex(id, 'auto', pdf.status !== 'pending');
         queued++;
       } catch (e) {
         failList.push(`${pdf.filename}: ${e}`);
@@ -337,7 +369,7 @@
     await refreshQueueStatus();
     isBatchWorking = false;
 
-    let text = `批量 OCR：已加入队列 ${queued} 个`;
+    let text = `批量索引：已启动 ${queued} 个`;
     if (skipped > 0) text += `，跳过 ${skipped} 个（处理中/已排队）`;
     if (failList.length > 0) text += `\n失败：\n${failList.join('\n')}`;
     await message(text, { title: '批量 OCR', kind: 'info' });
@@ -436,17 +468,28 @@
 
   async function handleStartOcr(id: number, force: boolean = false) {
     try {
-      await startOcr(id, force);
-      await refreshQueueStatus();
+      await startIndex(id, 'auto', force);
+      await loadPdfs();
     } catch (e) {
-      alert('启动OCR失败: ' + e);
+      alert('启动索引失败: ' + e);
     }
+  }
+
+  async function handleShowMap(id: number) {
+    await selectPdf(id);
+    keyPageMapPdfId.set(id);
+    showKeyPageMap.set(true);
   }
 
   async function handleCancelTask(id: number) {
     try {
-      const cancelled = await cancelOcrTask(id);
+      const cancelled = await cancelIndexJob(id);
       if (cancelled) {
+        indexRevision.update(n => n + 1);
+        return;
+      }
+      const legacyCancelled = await cancelOcrTask(id);
+      if (legacyCancelled) {
         await refreshQueueStatus();
       } else {
         alert('无法取消正在运行的任务');
@@ -571,7 +614,7 @@
           {pdf}
           active={$selectedPdfId === pdf.id}
           queuePosition={getQueuePosition(pdf.id)}
-          progress={$ocrProgress.get(pdf.id)}
+          progress={$indexProgress.get(pdf.id) ?? $ocrProgress.get(pdf.id)}
           selectable={selectionMode}
           checked={selectedIds.includes(pdf.id)}
           onToggle={toggleSelect}
@@ -579,6 +622,7 @@
           onStartOcr={handleStartOcr}
           onCancel={handleCancelTask}
           onDelete={handleDelete}
+          onShowMap={handleShowMap}
         />
       {/each}
     </ul>

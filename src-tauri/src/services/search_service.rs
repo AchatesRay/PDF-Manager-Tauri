@@ -84,8 +84,10 @@ impl SearchService {
         // 索引版本文件，用于检测 schema 变化
         // v5: folder_id 支持 INDEXED 查询下推
         // v6: 中文 bigram（双字滑窗）索引，支持任意子串查询（Q-1）
+        // v7: 关键页优先索引（schema v7）——只把 native/ocr 有效页写入索引；
+        //     升级重建后由 commands::search::refill_index_from_db 自动回填。
         let version_file = index_path.join(".version");
-        let current_version = "6";
+        let current_version = "7";
 
         let existing_version = if version_file.exists() {
             Some(std::fs::read_to_string(&version_file).unwrap_or_default())
