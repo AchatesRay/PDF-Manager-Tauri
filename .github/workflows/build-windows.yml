@@ -61,6 +61,18 @@ jobs:
           Copy-Item bin/pdfium.dll src-tauri/pdfium.dll -Force
           Write-Host ("pdfium.dll version: " + (Get-Item src-tauri/pdfium.dll).VersionInfo.FileVersion)
 
+      - name: Prepare ORT dylib output dirs (ort-sys rc.12 workaround)
+        shell: pwsh
+        run: |
+          # ort-sys 2.0.0-rc.12 的 copy-dylibs 在可创建符号链接的 Windows runner 上会向
+          # target/<profile>/build/{examples,deps} 建链接；目录不存在时 fs::copy 直接 panic。
+          # 预先创建目录，保证 debug（单测）与 release（打包）构建都能通过。
+          foreach ($cfg in @('debug', 'release')) {
+            foreach ($sub in @('examples', 'deps')) {
+              New-Item -ItemType Directory -Force -Path "src-tauri/target/$cfg/build/$sub" | Out-Null
+            }
+          }
+
       - name: Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 
