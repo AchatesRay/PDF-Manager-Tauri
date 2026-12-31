@@ -913,7 +913,7 @@ impl OcrService {
             debug!("处理分块 #{}: ({},{}) - ({},{})", idx, x0, y0, x1, y1);
 
             // 裁剪原始分辨率分块；只对分块做 max_dimension 上限缩放
-            let tile = image.crop(x0, y0, x1 - x0, y1 - y0);
+            let tile = image.crop_imm(x0, y0, x1 - x0, y1 - y0);
             let (mut proc_tile, mut coord_scale) = fit_tile_to_max_dimension(&tile, max_dimension);
             let mut memory_retry_count = 0u32;
 
@@ -1445,7 +1445,7 @@ mod tests {
         assert_eq!(tiles.len(), 2, "1414×2000 应分为 2 个横带");
 
         for (x0, y0, x1, y1) in tiles {
-            let tile = src.crop(x0, y0, x1 - x0, y1 - y0);
+            let tile = src.crop_imm(x0, y0, x1 - x0, y1 - y0);
             assert_eq!(tile.width(), 1414);
             let (proc_tile, coord_scale) = fit_tile_to_max_dimension(&tile, 1000);
             assert_eq!(proc_tile.width(), 1000, "分块宽度应封顶到 1000");
@@ -1458,7 +1458,7 @@ mod tests {
         }
 
         // max_dimension=2000 时，1414×1200 分块不再缩放，保留原始细节
-        let tile = src.crop(0, 0, 1414, 1200);
+        let tile = src.crop_imm(0, 0, 1414, 1200);
         let (proc_tile, coord_scale) = fit_tile_to_max_dimension(&tile, 2000);
         assert_eq!((proc_tile.width(), proc_tile.height()), (1414, 1200));
         assert_eq!(coord_scale, 1.0);
