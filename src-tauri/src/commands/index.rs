@@ -16,10 +16,13 @@ use tauri::{Emitter, Manager, State};
 use tracing::{debug, error, info, warn};
 
 use crate::commands::settings::DEFAULT_OCR_MAX_IMAGE_DIMENSION;
-use crate::db::{get_setting, Db, SETTING_OCR_MAX_IMAGE_DIMENSION, SETTING_OCR_PREPROCESS_MODE};
+use crate::db::{
+    get_setting, Db, SETTING_OCR_MAX_IMAGE_DIMENSION, SETTING_OCR_PREPROCESS_MODE,
+    SETTING_PROCUREMENT_MAX_PAGES,
+};
 use crate::models::{
     CoverageState, DocNodeInfo, ExpandedSearchResponse, IndexCoverage, IndexMode, IndexProgress,
-    IndexState, KeyPageInfo, KeyPageMap, SupplementPage, TextSource,
+    IndexState, KeyPageInfo, KeyPageMap, ProcurementSegmentInfo, SupplementPage, TextSource,
 };
 use crate::services::chunk_service::{build_chunks, content_hash};
 use crate::services::contract_roles::looks_like_toc;
@@ -28,12 +31,18 @@ use crate::services::memory_monitor::{can_start_task, estimate_task_memory, is_l
 use crate::services::model_manager::ModelType;
 use crate::services::native_text::{clean_native_text, extract_printed_page_number};
 use crate::services::ocr_service::{
-    high_res_retry_dimension, ocr_text_score, OcrService, PreprocessMode,
+    high_res_retry_dimension, is_suspect_page, measure_page_visual, ocr_text_score, OcrService,
+    PreprocessMode,
 };
 use crate::services::page_selector::{
-    plan_pages, PageSignal, SelectionInput, VisualSignal, SHORT_DOC_PAGE_LIMIT,
+    plan_pages, PageSignal, SelectionInput, SelectionPlan, VisualSignal, SHORT_DOC_PAGE_LIMIT,
 };
 use crate::services::pdf_service::{classify_pdf_type, DocumentAnalysis, PdfService};
+use crate::services::procurement_locator::{
+    detect_rotation_suspect, plan_procurement_pages, probe_image_with_rotation, ProbeText,
+    ProcurementPageInput, ProcurementPlan, DEFAULT_PROCUREMENT_MAX_PAGES,
+    PROBE_RENDER_DIMENSION, REASON_BUDGET_CAP, REASON_PENDING, REASON_SKIPPED,
+};
 use crate::services::query_expander::{
     detect_query_intents, expand_query, retrieval_terms, suggested_page_roles,
 };
@@ -52,8 +61,9 @@ pub const PIPELINE_VERSION: i32 = 7;
 
 /// 启动关键页优先索引（异步：命令立即返回，进度通过 `index-progress` 事件推送）。
 ///
-/// - `mode`: `auto`（默认）/ `key_page` / `full`
-/// - `force`: 清空既有页结果与搜索索引后重跑
+/// - `mode`: `auto`（默认）/ `key_page` / `full` / `procurement`
+///   （`auto`：≤12 页 full；>12 页扫描型 procurement；其余 key_page）
+/// - `force`: 清空既有页结果与搜索索引后重跑；`false` 时采购模式可断点续跑
 #[tauri::command]
 pub fn start_index(
     pdf_id: i64,
@@ -239,6 +249,13 @@ pub fn get_key_page_map(pdf_id: i64, db: State<'_, Db>) -> Result<KeyPageMap, St
         .filter_map(|r| r.ok())
         .collect();
 
+    let (
+        procurement_located,
+        procurement_budget_limited,
+        procurement_max_pages,
+        procurement_segments,
+    ) = load_procurement_map_fields(&conn, pdf_id, &coverage)?;
+
     Ok(KeyPageMap {
         pdf_id,
         filename: coverage.filename.clone(),
@@ -248,6 +265,10 @@ pub fn get_key_page_map(pdf_id: i64, db: State<'_, Db>) -> Result<KeyPageMap, St
         coverage,
         pages,
         nodes,
+        procurement_located,
+        procurement_budget_limited,
+        procurement_max_pages,
+        procurement_segments,
     })
 }
 
@@ -540,8 +561,9 @@ fn parse_requested_mode(mode: Option<&str>) -> Result<Option<IndexMode>, String>
         None | Some("") | Some("auto") => Ok(None),
         Some("full") => Ok(Some(IndexMode::Full)),
         Some("key_page") | Some("keypage") => Ok(Some(IndexMode::KeyPage)),
+        Some("procurement") | Some("procure") => Ok(Some(IndexMode::Procurement)),
         Some(other) => Err(format!(
-            "未知索引模式: {}（可选 auto / key_page / full）",
+            "未知索引模式: {}（可选 auto / key_page / full / procurement）",
             other
         )),
     }
@@ -638,18 +660,76 @@ fn compute_index_coverage(conn: &Connection, pdf_id: i64) -> Result<IndexCoverag
         100.0
     };
 
-    let notice = if pending_scan_pages > 0 {
+    let is_procurement_mode = index_mode == IndexMode::Procurement.to_string()
+        || index_state.starts_with("procurement_");
+    let (procurement_segments, procurement_budget_limited_raw) = if is_procurement_mode {
+        load_procurement_summary(conn, pdf_id)?
+    } else {
+        (Vec::new(), false)
+    };
+    let procurement_located = if is_procurement_mode {
+        if index_state == IndexState::ProcurementUnlocated.as_str() {
+            Some(false)
+        } else if !procurement_segments.is_empty() {
+            Some(true)
+        } else if index_state == IndexState::ProcurementReady.as_str() {
+            // 没有写入任何采购段，却也不是 unlocated（例如全部采购页 OCR 失败前未写回）：
+            // 按“未定位/无采购段”渲染，避免前端误以为已定位。
+            Some(false)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let procurement_budget_limited = if is_procurement_mode {
+        Some(procurement_budget_limited_raw)
+    } else {
+        None
+    };
+    let procurement_max_pages = if is_procurement_mode {
+        Some(load_procurement_max_pages(conn))
+    } else {
+        None
+    };
+
+    let notice = if is_procurement_mode && index_state == IndexState::ProcurementUnlocated.as_str() {
         Some(format!(
-            "{} 个高价值页面尚未 OCR 扫描，搜索可能漏检，可按需补扫。",
+            "未在文档中定位到采购内容段（报价/清单表或技术规范），{} 个扫描页尚未 OCR；可全量 OCR 或在关键页地图中手动选页补扫。",
             pending_scan_pages
         ))
+    } else if is_procurement_mode && pending_scan_pages > 0 && procurement_budget_limited_raw {
+        Some(format!(
+            "已按采购模式识别采购段；受每份最多 {} 页预算限制，仍有 {} 个扫描页待补扫，可在关键页地图中一键继续。",
+            load_procurement_max_pages(conn),
+            pending_scan_pages
+        ))
+    } else if pending_scan_pages > 0 {
+        if is_procurement_mode {
+            Some(format!(
+                "采购模式仍有 {} 个扫描页尚未 OCR（可一键继续补扫）。",
+                pending_scan_pages
+            ))
+        } else {
+            Some(format!(
+                "{} 个高价值页面尚未 OCR 扫描，搜索可能漏检，可按需补扫。",
+                pending_scan_pages
+            ))
+        }
     } else if index_state == IndexState::PartialError.as_str() {
         Some("部分页面处理失败，可在关键页地图中重试补扫。".to_string())
     } else if skipped_pages > 0 {
-        Some(format!(
-            "按关键页策略跳过了 {} 个低价值页面（可随时手动补扫）。",
-            skipped_pages
-        ))
+        if is_procurement_mode {
+            Some(format!(
+                "采购模式已跳过 {} 个非采购页（可随时手动补扫）。",
+                skipped_pages
+            ))
+        } else {
+            Some(format!(
+                "按关键页策略跳过了 {} 个低价值页面（可随时手动补扫）。",
+                skipped_pages
+            ))
+        }
     } else {
         None
     };
@@ -673,7 +753,128 @@ fn compute_index_coverage(conn: &Connection, pdf_id: i64) -> Result<IndexCoverag
         searchable_percent,
         ocr_coverage_percent,
         notice,
+        procurement_located,
+        procurement_budget_limited,
+        procurement_max_pages,
     })
+}
+
+fn procurement_kind_code(kind_label: &str) -> &'static str {
+    match kind_label {
+        "报价/清单表" => "quote_table",
+        "技术规范" => "tech_spec",
+        _ => "mixed",
+    }
+}
+
+/// 从已落库的页元数据重建采购段摘要（按连续页 + 相同锚点合并）。
+/// 返回 `(segments, budget_limited)`；非采购模式数据返回空 + false。
+fn load_procurement_summary(
+    conn: &Connection,
+    pdf_id: i64,
+) -> Result<(Vec<ProcurementSegmentInfo>, bool), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT page_number, COALESCE(coverage_state, 'unindexed'),
+                    COALESCE(key_reasons, '[]')
+             FROM pdf_pages WHERE pdf_id = ?1 ORDER BY page_number ASC",
+        )
+        .map_err(|e| format!("准备采购段查询失败: {}", e))?;
+    let rows = stmt
+        .query_map(params![pdf_id], |row| {
+            Ok((
+                row.get::<_, i32>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| format!("执行采购段查询失败: {}", e))?;
+
+    let mut segments: Vec<ProcurementSegmentInfo> = Vec::new();
+    let mut budget_limited = false;
+    for row in rows {
+        let (pn, cov, reasons_raw) = row.map_err(|e| format!("解析采购段数据失败: {}", e))?;
+        let reasons: Vec<String> = serde_json::from_str(&reasons_raw).unwrap_or_default();
+        if reasons.iter().any(|r| r == crate::services::procurement_locator::REASON_BUDGET_CAP) {
+            budget_limited = true;
+        }
+        let seg_label = reasons
+            .iter()
+            .find_map(|r| r.strip_prefix("采购段:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(kind_label) = seg_label else {
+            continue;
+        };
+        let anchor_title = reasons
+            .iter()
+            .find_map(|r| r.strip_prefix("锚点:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(kind_label)
+            .to_string();
+        let is_ocr = cov == CoverageState::Ocr.as_str();
+
+        let merge_with_last = segments.last().map(|last| {
+            last.end_page + 1 == pn
+                && last.kind_label == kind_label
+                && last.anchor_title == anchor_title
+        });
+        if merge_with_last == Some(true) {
+            if let Some(last) = segments.last_mut() {
+                last.end_page = pn;
+                if is_ocr {
+                    last.ocr_pages += 1;
+                }
+            }
+        } else {
+            segments.push(ProcurementSegmentInfo {
+                start_page: pn,
+                end_page: pn,
+                kind: procurement_kind_code(kind_label).to_string(),
+                kind_label: kind_label.to_string(),
+                anchor_title,
+                ocr_pages: if is_ocr { 1 } else { 0 },
+            });
+        }
+    }
+    Ok((segments, budget_limited))
+}
+
+fn load_procurement_map_fields(
+    conn: &Connection,
+    pdf_id: i64,
+    coverage: &IndexCoverage,
+) -> Result<
+    (
+        Option<bool>,
+        Option<bool>,
+        Option<u32>,
+        Vec<ProcurementSegmentInfo>,
+    ),
+    String,
+> {
+    let is_procurement_mode = coverage.index_mode == IndexMode::Procurement.to_string()
+        || coverage.index_state.starts_with("procurement_");
+    if !is_procurement_mode {
+        return Ok((None, None, None, Vec::new()));
+    }
+    let (segments, budget_limited) = load_procurement_summary(conn, pdf_id)?;
+    let located = if coverage.index_state == IndexState::ProcurementUnlocated.as_str() {
+        Some(false)
+    } else if !segments.is_empty() {
+        Some(true)
+    } else if coverage.index_state == IndexState::ProcurementReady.as_str() {
+        Some(false)
+    } else {
+        None
+    };
+    Ok((
+        located,
+        Some(budget_limited),
+        Some(load_procurement_max_pages(conn)),
+        segments,
+    ))
 }
 
 // ============================================================================
@@ -1148,6 +1349,12 @@ fn mark_index_failed(app_handle: &tauri::AppHandle, pdf_id: i64, err: &str) {
     );
 }
 
+fn load_procurement_max_pages(conn: &Connection) -> u32 {
+    get_setting(conn, SETTING_PROCUREMENT_MAX_PAGES)
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_PROCUREMENT_MAX_PAGES)
+}
+
 fn load_max_image_dimension(conn: &Connection) -> u32 {
     get_setting(conn, SETTING_OCR_MAX_IMAGE_DIMENSION)
         .and_then(|v| v.parse::<u32>().ok())
@@ -1195,6 +1402,9 @@ struct ExistingPage {
     text_source: TextSource,
     indexed: bool,
     manual_key: bool,
+    coverage_state: CoverageState,
+    reasons: Vec<String>,
+    coverage_note: Option<String>,
     printed_page: Option<u32>,
 }
 
@@ -1203,7 +1413,8 @@ fn load_existing_pages(conn: &Connection, pdf_id: i64) -> Result<HashMap<i32, Ex
         .prepare(
             "SELECT page_number, COALESCE(ocr_text, ''), COALESCE(ocr_status, 'pending'),
                     COALESCE(text_source, 'none'), COALESCE(coverage_state, 'unindexed'),
-                    COALESCE(is_key, 0), COALESCE(key_reasons, '[]'), printed_page
+                    COALESCE(is_key, 0), COALESCE(key_reasons, '[]'), printed_page,
+                    coverage_note
              FROM pdf_pages WHERE pdf_id = ?1",
         )
         .map_err(|e| format!("准备已有页查询失败: {}", e))?;
@@ -1219,14 +1430,24 @@ fn load_existing_pages(conn: &Connection, pdf_id: i64) -> Result<HashMap<i32, Ex
                 row.get::<_, i32>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, Option<i32>>(7)?,
+                row.get::<_, Option<String>>(8)?,
             ))
         })
         .map_err(|e| format!("执行已有页查询失败: {}", e))?;
 
     let mut out: HashMap<i32, ExistingPage> = HashMap::new();
     for row in rows {
-        let (pn, text, ocr_status, text_source, coverage_state, is_key, reasons_raw, printed) =
-            row.map_err(|e| format!("解析已有页失败: {}", e))?;
+        let (
+            pn,
+            text,
+            ocr_status,
+            text_source,
+            coverage_state,
+            is_key,
+            reasons_raw,
+            printed,
+            coverage_note,
+        ) = row.map_err(|e| format!("解析已有页失败: {}", e))?;
         let usable_text = !text.trim().is_empty();
         let src = TextSource::parse(&text_source);
         let cov = CoverageState::parse(&coverage_state);
@@ -1242,13 +1463,17 @@ fn load_existing_pages(conn: &Connection, pdf_id: i64) -> Result<HashMap<i32, Ex
             TextSource::None
         };
         let reasons: Vec<String> = serde_json::from_str(&reasons_raw).unwrap_or_default();
+        let manual_key = is_key != 0 && reasons.iter().any(|r| r == "manual");
         out.insert(
             pn,
             ExistingPage {
                 text,
                 text_source: effective_source,
                 indexed,
-                manual_key: is_key != 0 && reasons.iter().any(|r| r == "manual"),
+                manual_key,
+                coverage_state: cov,
+                reasons,
+                coverage_note,
                 printed_page: printed.map(|p| p.max(0) as u32),
             },
         );
@@ -1267,6 +1492,8 @@ fn ocr_page_core(
     ocr_service: &State<'_, Mutex<OcrService>>,
     pdf_service: &State<'_, Mutex<PdfService>>,
     max_dimension: u32,
+    // 采购模式探针已判定的页面旋转角（0/90/270）；None/0 时走原有方向探测。
+    rotation_hint: Option<u32>,
 ) -> Result<PageIndexEntry, String> {
     let dim = current_render_dimension(max_dimension);
 
@@ -1284,8 +1511,20 @@ fn ocr_page_core(
         let mut svc = ocr_service
             .lock()
             .map_err(|e| format!("OCR服务锁定失败: {}", e))?;
-        svc.recognize_with_orientation_probe(&image, dim)
-            .map_err(|e| format!("OCR识别失败: page={}, {}", page_number, e))?
+        match rotation_hint.filter(|d| *d % 360 != 0) {
+            Some(deg) => {
+                // 探针已经确认该页侧转（如横向报价表），直接按该角度识别，避免方向探测再跑 4 遍。
+                let first = svc
+                    .recognize_at_rotation(&image, dim, deg)
+                    .map_err(|e| format!("OCR识别失败: page={}, {}", page_number, e))?;
+                let visual = measure_page_visual(&image);
+                let suspect = is_suspect_page(&first.text, visual);
+                (first, deg, suspect)
+            }
+            None => svc
+                .recognize_with_orientation_probe(&image, dim)
+                .map_err(|e| format!("OCR识别失败: page={}, {}", page_number, e))?,
+        }
     };
 
     if needs_high_res && !is_low_memory() {
@@ -1616,6 +1855,97 @@ fn load_search_entries(conn: &Connection, pdf_id: i64) -> Result<Vec<PageIndexEn
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
+/// 把采购定位结果叠加到基础 SelectionPlan：
+/// - OCR 页 → pending_scan（OCR 成功后由步骤 10 改为 ocr）；
+/// - 非采购页 → skipped；
+/// - 受预算限制/未定位的扫描页 → pending_scan；
+/// - 原生/已有 OCR 页不动（保持可搜索）。
+fn apply_procurement_to_plan(
+    plan: &mut SelectionPlan,
+    pp: &ProcurementPlan,
+    inputs: &[ProcurementPageInput],
+) {
+    plan.mode = IndexMode::Procurement;
+    plan.budget = pp.max_pages;
+    plan.budget_used = pp.ocr_pages.len() as u32;
+    plan.ocr_pages = pp.ocr_pages.clone();
+    plan.skipped_pages = pp.skipped_pages.clone();
+
+    let ocr_set: HashSet<i32> = pp.ocr_pages.iter().copied().collect();
+    plan.mandatory_pages.retain(|p| ocr_set.contains(p));
+    let skipped_set: HashSet<i32> = pp.skipped_pages.iter().copied().collect();
+    let pending_set: HashSet<i32> = pp.pending_pages.iter().copied().collect();
+    let manual_set: HashSet<i32> = inputs
+        .iter()
+        .filter(|i| i.manual_key)
+        .map(|i| i.page_number)
+        .collect();
+    let prev_skipped_set: HashSet<i32> = inputs
+        .iter()
+        .filter(|i| i.previously_skipped && !i.manual_key)
+        .map(|i| i.page_number)
+        .collect();
+
+    for d in plan.decisions.iter_mut() {
+        let pn = d.page_number;
+        if ocr_set.contains(&pn) {
+            d.ocr_needed = true;
+            d.coverage_state = CoverageState::PendingScan;
+            d.text_source = TextSource::None;
+            let is_manual = manual_set.contains(&pn);
+            d.is_key = is_manual;
+            d.mandatory = is_manual;
+            d.key_score = if is_manual { 80.0 } else { 60.0 };
+            d.key_reasons = pp
+                .page_reasons
+                .get(&pn)
+                .cloned()
+                .unwrap_or_else(|| vec!["采购内容".to_string()]);
+        } else if skipped_set.contains(&pn) || prev_skipped_set.contains(&pn) {
+            d.ocr_needed = false;
+            d.coverage_state = CoverageState::Skipped;
+            d.text_source = TextSource::None;
+            d.is_key = false;
+            d.mandatory = false;
+            d.key_score = 0.0;
+            d.key_reasons = pp
+                .page_reasons
+                .get(&pn)
+                .cloned()
+                .unwrap_or_else(|| vec![REASON_SKIPPED.to_string()]);
+        } else if pending_set.contains(&pn) {
+            d.ocr_needed = false;
+            d.coverage_state = CoverageState::PendingScan;
+            d.text_source = TextSource::None;
+            d.is_key = false;
+            d.mandatory = false;
+            d.key_score = 20.0;
+            d.key_reasons = pp
+                .page_reasons
+                .get(&pn)
+                .cloned()
+                .unwrap_or_else(|| vec![REASON_PENDING.to_string()]);
+        } else if let Some(inp) = inputs.iter().find(|i| i.page_number == pn) {
+            // 已有文本页（原生/历史 OCR）：保留既有采购段/锚点/备注原因，
+            // 仅清除上一轮的限额续跑标记（新限额页会在上面的 ocr 分支重新写入）。
+            if !inp.existing_reasons.is_empty() {
+                let mut preserved: Vec<String> = inp
+                    .existing_reasons
+                    .iter()
+                    .filter(|r| pp.budget_limited || r.as_str() != REASON_BUDGET_CAP)
+                    .cloned()
+                    .collect();
+                if preserved.is_empty() {
+                    preserved = inp.existing_reasons.clone();
+                }
+                d.key_reasons = preserved;
+                d.is_key = inp.existing_reasons.iter().any(|r| r == "manual");
+                d.mandatory = false;
+            }
+        }
+    }
+}
+
 fn run_index_job_inner(
     app_handle: &tauri::AppHandle,
     pdf_id: i64,
@@ -1822,15 +2152,44 @@ fn run_index_job_inner(
     }
     signals.sort_by_key(|s| s.page_number);
 
+    // 4.5) 实际索引模式（auto 路由）：
+    // - ≤12 页：全量；
+    // - >12 页且扫描型（原生可用文本不足一半）：采购内容模式（只识别采购段 + 首页窗口）；
+    // - >12 页且文字型：保留关键页优先。
+    // 显式 key_page / full / procurement 始终按用户指定执行。
+    let effective_mode = match requested_mode {
+        Some(m) => m,
+        None => {
+            if page_count <= SHORT_DOC_PAGE_LIMIT {
+                IndexMode::Full
+            } else if native_usable_count * 2 < page_count as usize {
+                IndexMode::Procurement
+            } else {
+                IndexMode::KeyPage
+            }
+        }
+    };
+    info!(
+        "索引模式路由: pdf_id={}, requested={:?}, effective={}, pages={}, native_usable={}",
+        pdf_id,
+        requested_mode,
+        effective_mode,
+        page_count,
+        native_usable_count
+    );
+
     // 5) 扫描件探测：无书签且几乎无原生可用文本时，先 OCR 封面/目录候选/尾页。
-    //    目录解析需要目录页文本，之后再跑完整选择算法，避免“盲选”预算。
+    //    采购模式由步骤 7 的顶部条带探针完成定位，不走这里（避免先全量 OCR 多页）。
     let need_probe = page_count > SHORT_DOC_PAGE_LIMIT
         && bookmarks.len() < 2
-        && native_usable_count * 5 < page_count as usize;
+        && native_usable_count * 5 < page_count as usize
+        && effective_mode != IndexMode::Procurement;
 
     let mut ocr_ready_checked = false;
     let mut ocr_unavailable: Option<String> = None;
     let mut probe_errors: usize = 0;
+    // 采购模式的定位结果；非采购模式保持 None。
+    let mut procurement_plan: Option<ProcurementPlan> = None;
     // 本次真正 OCR 成功的页：步骤 10 写回覆盖度时据此标 ocr，
     // 不能只信 plan（plan 在 OCR 前计算，当时这些页还是 pending_scan）。
     let mut ocr_succeeded_pages: HashSet<i32> = HashSet::new();
@@ -1891,6 +2250,7 @@ fn run_index_job_inner(
                             &ocr_service,
                             &pdf_service,
                             dim,
+                            None,
                         ) {
                             Ok(entry) => {
                                 ocr_succeeded_pages.insert(*pn);
@@ -1989,22 +2349,194 @@ fn run_index_job_inner(
         }
     }
 
-    // 7) 关键页路由与预算分配（纯函数）。
-    let plan = plan_pages(&SelectionInput {
+    // 7) 页面选择：先得到基础路由（角色/分数），采购模式再叠加条带探针定位结果。
+    let base_requested = match effective_mode {
+        IndexMode::Procurement => {
+            if page_count <= SHORT_DOC_PAGE_LIMIT {
+                Some(IndexMode::Full)
+            } else {
+                Some(IndexMode::KeyPage)
+            }
+        }
+        other => Some(other),
+    };
+    let mut plan = plan_pages(&SelectionInput {
         filename: filename.clone(),
         page_count,
-        requested_mode,
+        requested_mode: base_requested,
         pages: signals.clone(),
     });
+
+    if effective_mode == IndexMode::Procurement && !cancelled {
+        ocr_ready_checked = true;
+        ensure_ocr_ready(&ocr_service)
+            .map_err(|e| format!("采购内容模式需要 OCR 服务来定位采购段: {}", e))?;
+        if let Ok(conn) = db.lock() {
+            let _ = conn.execute(
+                "UPDATE pdfs SET index_state = 'procurement_processing', updated_at = datetime('now') WHERE id = ?1",
+                params![pdf_id],
+            );
+        }
+        emit_index_progress(
+            app_handle,
+            pdf_id,
+            "procurement_processing",
+            0,
+            page_count.max(0) as u32,
+            0,
+            page_count.max(0) as u32,
+            "processing",
+            Some("定位采购内容：正在对扫描页做顶部条带探针".to_string()),
+        );
+
+        let max_pages = {
+            let conn = db.lock().map_err(|e| format!("数据库锁定失败: {}", e))?;
+            load_procurement_max_pages(&conn)
+        };
+
+        let mut inputs: Vec<ProcurementPageInput> = Vec::with_capacity(page_count as usize);
+        for pn in 1..=page_count {
+            let sig = signals.iter().find(|s| s.page_number == pn);
+            let existed = existing.get(&pn);
+            let native_usable = sig.map(|s| s.native_usable).unwrap_or(false);
+            let already_indexed = sig.map(|s| s.already_indexed).unwrap_or(false);
+            let manual_key = sig.map(|s| s.manual_key).unwrap_or(false);
+            let previously_skipped = existed
+                .map(|e| {
+                    e.coverage_state == CoverageState::Skipped
+                        && e.reasons.iter().any(|r| r == REASON_SKIPPED)
+                })
+                .unwrap_or(false);
+            let mut inp = ProcurementPageInput::new(pn);
+            inp.scanned = !native_usable && !already_indexed;
+            inp.already_indexed = native_usable || already_indexed;
+            inp.previously_skipped = previously_skipped;
+            inp.manual_key = manual_key;
+            inp.existing_reasons = existed.map(|e| e.reasons.clone()).unwrap_or_default();
+            inputs.push(inp);
+        }
+
+        const PROBE_CANCELLED: &str = "__procurement_probe_cancelled__";
+        let mut probe_failed_pages: Vec<i32> = Vec::new();
+        let mut probed_counter: u32 = 0;
+        let plan_result = {
+            let mut probe_closure = |pn: i32| -> Result<ProbeText, String> {
+                if index_runtime.is_cancelled(pdf_id) {
+                    return Err(PROBE_CANCELLED.to_string());
+                }
+                let image = {
+                    let svc = pdf_service
+                        .lock()
+                        .map_err(|e| format!("PDF服务锁定失败: {}", e))?;
+                    svc.render_page_with_limit(
+                        Path::new(&storage_path),
+                        pn as u32,
+                        PROBE_RENDER_DIMENSION,
+                    )
+                };
+                let image = match image {
+                    Ok(img) => img,
+                    Err(e) => {
+                        warn!("采购探针渲染失败: pdf_id={}, page={}, {}", pdf_id, pn, e);
+                        probe_failed_pages.push(pn);
+                        probed_counter += 1;
+                        return Ok(ProbeText::default());
+                    }
+                };
+                let suspect = detect_rotation_suspect(&image);
+                let result = {
+                    let mut osvc = ocr_service
+                        .lock()
+                        .map_err(|e| format!("OCR服务锁定失败: {}", e))?;
+                    probe_image_with_rotation(&mut osvc, &image, suspect)
+                };
+                probed_counter += 1;
+                emit_index_progress(
+                    app_handle,
+                    pdf_id,
+                    "procurement_processing",
+                    probed_counter,
+                    page_count.max(0) as u32,
+                    0,
+                    page_count.max(0) as u32,
+                    "processing",
+                    Some(format!("采购内容定位：已探测 {} 页", probed_counter)),
+                );
+                match result {
+                    Ok(p) => Ok(p),
+                    Err(e) => {
+                        warn!("采购探针 OCR 失败: pdf_id={}, page={}, {}", pdf_id, pn, e);
+                        probe_failed_pages.push(pn);
+                        Ok(ProbeText::default())
+                    }
+                }
+            };
+            plan_procurement_pages(&inputs, page_count, max_pages, &mut probe_closure)
+        };
+
+        match plan_result {
+            Err(e) if e == PROBE_CANCELLED => {
+                cancelled = true;
+                // 取消时把全部尚未索引的扫描页如实标为待补扫，避免写成 skipped。
+                let mut fallback = ProcurementPlan {
+                    located: true,
+                    // 保留上一轮限额续跑标记：探针阶段被取消时不能丢掉采购段延续上下文。
+                    budget_limited: true,
+                    max_pages,
+                    ..Default::default()
+                };
+                for inp in &inputs {
+                    if inp.scanned && !inp.already_indexed && !inp.previously_skipped {
+                        fallback.pending_pages.push(inp.page_number);
+                        fallback.page_reasons.insert(
+                            inp.page_number,
+                            vec![REASON_PENDING.to_string()],
+                        );
+                        fallback.page_notes.insert(
+                            inp.page_number,
+                            "索引已取消，待补扫".to_string(),
+                        );
+                    }
+                }
+                apply_procurement_to_plan(&mut plan, &fallback, &inputs);
+                procurement_plan = Some(fallback);
+            }
+            Err(e) => return Err(format!("采购内容定位失败: {}", e)),
+            Ok(mut pp) => {
+                // 单页探针失败：不当作非采购页，保留为 pending_scan 待补扫。
+                for pn in &probe_failed_pages {
+                    if pp.ocr_pages.contains(pn) {
+                        continue;
+                    }
+                    pp.skipped_pages.retain(|p| p != pn);
+                    if !pp.pending_pages.contains(pn) {
+                        pp.pending_pages.push(*pn);
+                    }
+                    pp.page_reasons
+                        .insert(*pn, vec![REASON_PENDING.to_string()]);
+                    pp.page_notes
+                        .insert(*pn, "探针识别失败，待补扫".to_string());
+                }
+                pp.pending_pages.sort_unstable();
+                apply_procurement_to_plan(&mut plan, &pp, &inputs);
+                procurement_plan = Some(pp);
+            }
+        }
+    }
+
     info!(
-        "关键页路由完成: pdf_id={}, mode={}, budget={}/{}, ocr_pages={}, mandatory={}, skipped={}",
+        "路由完成: pdf_id={}, mode={}, budget={}/{}, ocr_pages={}, pending={}, skipped={}, mandatory={}",
         pdf_id,
         plan.mode,
         plan.budget_used,
         plan.budget,
         plan.ocr_pages.len(),
-        plan.mandatory_pages.len(),
-        plan.skipped_pages.len()
+        procurement_plan
+            .as_ref()
+            .map(|p| p.pending_pages.len())
+            .unwrap_or(0),
+        plan.skipped_pages.len(),
+        plan.mandatory_pages.len()
     );
 
     // 内存估算按“实际计划 OCR 的页数”而非总页数（关键页模式避免无谓高估/排队）。
@@ -2061,6 +2593,7 @@ fn run_index_job_inner(
     let phase = match plan.mode {
         IndexMode::Full => "full_processing",
         IndexMode::KeyPage => "key_pages_processing",
+        IndexMode::Procurement => "procurement_processing",
     };
     if !cancelled {
         if let Ok(conn) = db.lock() {
@@ -2128,6 +2661,9 @@ fn run_index_job_inner(
         }
 
         let dim = current_render_dimension(max_image_dimension);
+        let rotation_hint = procurement_plan
+            .as_ref()
+            .and_then(|p| p.page_rotations.get(pn).copied());
         match ocr_page_core(
             pdf_id,
             *pn,
@@ -2138,6 +2674,7 @@ fn run_index_job_inner(
             &ocr_service,
             &pdf_service,
             dim,
+            rotation_hint,
         ) {
             Ok(entry) => {
                 ocr_done += 1;
@@ -2218,12 +2755,45 @@ fn run_index_job_inner(
             } else {
                 decision.text_source.as_str()
             };
+            let procurement_note = procurement_plan
+                .as_ref()
+                .and_then(|p| p.page_notes.get(&sig.page_number).cloned());
+            let existing_note = existing
+                .get(&sig.page_number)
+                .and_then(|e| e.coverage_note.clone());
             let coverage_note: Option<String> = if let Some(e) = failed_note {
                 Some(e.clone())
             } else if desired_coverage == CoverageState::PendingScan.as_str() {
-                Some("本次未 OCR，可按需补扫".to_string())
+                match procurement_note {
+                    Some(n)
+                        if !n.starts_with("采购段:")
+                            && n != "首页窗口"
+                            && n != "手动标记页" =>
+                    {
+                        Some(n)
+                    }
+                    _ => Some("本次未 OCR，可按需补扫".to_string()),
+                }
             } else if desired_coverage == CoverageState::Skipped.as_str() {
-                Some("低价值页，已跳过".to_string())
+                let fallback = if procurement_plan.is_some() {
+                    "非采购页（采购模式）".to_string()
+                } else {
+                    "低价值页，已跳过".to_string()
+                };
+                Some(
+                    procurement_note
+                        .or(existing_note)
+                        .unwrap_or(fallback),
+                )
+            } else if desired_coverage == CoverageState::Ocr.as_str() {
+                // 续跑时已 OCR 的采购段页不在本次探测结果里，保留原采购段备注。
+                procurement_note.or_else(|| {
+                    if procurement_plan.is_some() {
+                        existing_note
+                    } else {
+                        None
+                    }
+                })
             } else {
                 None
             };
@@ -2453,6 +3023,11 @@ fn run_index_job_inner(
             IndexState::PartialError.as_str()
         } else if plan.mode == IndexMode::Full {
             IndexState::FullReady.as_str()
+        } else if plan.mode == IndexMode::Procurement {
+            match procurement_plan.as_ref().map(|p| p.located) {
+                Some(false) => IndexState::ProcurementUnlocated.as_str(),
+                _ => IndexState::ProcurementReady.as_str(),
+            }
         } else {
             IndexState::KeyPagesReady.as_str()
         };
@@ -2547,6 +3122,13 @@ fn run_index_job_inner(
     } else {
         "done"
     };
+    // 未定位采购段不是错误，但终态事件需要带上提示，让前端自动弹出采购地图的
+    // “全量 OCR / 手动选页”选择界面（不自动转全量）。
+    let final_message = if final_state == IndexState::ProcurementUnlocated.as_str() {
+        Some("未定位到采购内容段：请选择全量 OCR 或手动标记页面后补扫".to_string())
+    } else {
+        error_message.clone()
+    };
     emit_index_progress(
         app_handle,
         pdf_id,
@@ -2556,7 +3138,7 @@ fn run_index_job_inner(
         indexed_count as u32,
         page_count as u32,
         final_status,
-        error_message.clone(),
+        final_message,
     );
 
     info!(
@@ -2700,6 +3282,7 @@ fn run_supplement_page(
         &ocr_service,
         &pdf_service,
         current_render_dimension(max_dim),
+        None,
     )?;
 
     {
@@ -2780,7 +3363,89 @@ mod tests {
             parse_requested_mode(Some("key_page")).unwrap(),
             Some(IndexMode::KeyPage)
         );
+        assert_eq!(
+            parse_requested_mode(Some("procurement")).unwrap(),
+            Some(IndexMode::Procurement)
+        );
+        assert_eq!(
+            parse_requested_mode(Some("procure")).unwrap(),
+            Some(IndexMode::Procurement)
+        );
         assert!(parse_requested_mode(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn procurement_coverage_reports_segments_and_budget() {
+        let conn = mem_conn();
+        insert_pdf(&conn, 1, "合同.pdf", 10);
+        conn.execute(
+            "UPDATE pdfs SET index_mode = 'procurement', index_state = 'procurement_ready',
+                 status = 'done' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pdf_pages
+                 (pdf_id, page_number, ocr_text, ocr_status, text_source, coverage_state,
+                  coverage_note, key_reasons)
+             VALUES
+                 (1, 1, '封面', 'done', 'ocr', 'ocr', '首页窗口',
+                  '[\"采购内容\",\"首页窗口\"]'),
+                 (1, 2, '技术规范书', 'done', 'ocr', 'ocr', '采购段:技术规范书',
+                  '[\"采购内容\",\"采购段:技术规范\",\"锚点:技术规范书\"]'),
+                 (1, 3, '参数表', 'done', 'ocr', 'ocr', '采购段:技术规范书',
+                  '[\"采购内容\",\"采购段:技术规范\",\"锚点:技术规范书\",\"procurement_budget_cap\"]'),
+                 (1, 4, NULL, 'pending', 'none', 'pending_scan', '受采购预算限制',
+                  '[\"采购段待补扫\"]'),
+                 (1, 5, NULL, 'pending', 'none', 'skipped', '非采购页',
+                  '[\"非采购页\"]')",
+            [],
+        )
+        .unwrap();
+
+        let cov = compute_index_coverage(&conn, 1).unwrap();
+        assert_eq!(cov.index_mode, "procurement");
+        assert_eq!(cov.procurement_located, Some(true));
+        assert_eq!(cov.procurement_budget_limited, Some(true));
+        assert_eq!(cov.procurement_max_pages, Some(DEFAULT_PROCUREMENT_MAX_PAGES));
+        assert!(cov.notice.as_deref().unwrap_or("").contains("预算限制"));
+
+        let (_located, _limited, _max, segments) =
+            load_procurement_map_fields(&conn, 1, &cov).unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].start_page, 2);
+        assert_eq!(segments[0].end_page, 3);
+        assert_eq!(segments[0].kind, "tech_spec");
+        assert_eq!(segments[0].anchor_title, "技术规范书");
+        assert_eq!(segments[0].ocr_pages, 2);
+    }
+
+    #[test]
+    fn procurement_unlocated_coverage_prompts_instead_of_silent_skip() {
+        let conn = mem_conn();
+        insert_pdf(&conn, 2, "无锚点合同.pdf", 30);
+        conn.execute(
+            "UPDATE pdfs SET index_mode = 'procurement', index_state = 'procurement_unlocated',
+                 status = 'done' WHERE id = 2",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pdf_pages
+                 (pdf_id, page_number, ocr_status, text_source, coverage_state, key_reasons)
+             VALUES (2, 1, 'pending', 'none', 'pending_scan', '[\"采购段待补扫\"]')",
+            [],
+        )
+        .unwrap();
+        let cov = compute_index_coverage(&conn, 2).unwrap();
+        assert_eq!(cov.procurement_located, Some(false));
+        assert_eq!(cov.pending_scan_pages, 1);
+        assert_eq!(cov.skipped_pages, 0);
+        assert!(cov
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("未在文档中定位到采购内容段"));
     }
 
     #[test]

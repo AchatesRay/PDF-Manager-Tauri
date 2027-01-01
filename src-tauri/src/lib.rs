@@ -239,6 +239,61 @@ pub fn run() {
                 });
             }
 
+            // 应用菜单：工具 → 水印处理（打开独立窗口，不改动主界面）
+            let menu_setup = (|| -> Result<(), String> {
+                let watermark_item = tauri::menu::MenuItem::with_id(
+                    &*app,
+                    "tools_watermark",
+                    "水印处理",
+                    true,
+                    None::<&str>,
+                )
+                .map_err(|e| e.to_string())?;
+                let tools_submenu = tauri::menu::Submenu::with_items(
+                    &*app,
+                    "工具",
+                    true,
+                    &[&watermark_item],
+                )
+                .map_err(|e| e.to_string())?;
+                let menu = tauri::menu::Menu::with_items(&*app, &[&tools_submenu])
+                    .map_err(|e| e.to_string())?;
+                app.set_menu(menu).map_err(|e| e.to_string())?;
+                Ok(())
+            })();
+            if let Err(e) = menu_setup {
+                warn!("初始化应用菜单失败: {}", e);
+            }
+
+            // 菜单事件：Windows 上在同步事件处理器中创建窗口会死锁，交给独立线程创建/聚焦
+            app.on_menu_event(|app_handle, event| {
+                let menu_id: &str = event.id().as_ref();
+                if menu_id == "tools_watermark" {
+                    let handle = app_handle.clone();
+                    std::thread::spawn(move || {
+                        if let Some(existing) = handle.get_webview_window("watermark") {
+                            let _ = existing.unminimize();
+                            let _ = existing.show();
+                            let _ = existing.set_focus();
+                            return;
+                        }
+                        let result = tauri::WebviewWindowBuilder::new(
+                            &handle,
+                            "watermark",
+                            tauri::WebviewUrl::App("watermark.html".into()),
+                        )
+                        .title("水印处理")
+                        .inner_size(980.0, 720.0)
+                        .center()
+                        .build();
+                        match result {
+                            Ok(_) => info!("水印处理窗口已打开"),
+                            Err(e) => warn!("创建水印处理窗口失败: {}", e),
+                        }
+                    });
+                }
+            });
+
             info!("应用初始化完成, 数据目录: {:?}, 安装目录: {:?}", data_dir, install_dir);
             info!("日志文件位置: {:?}", install_dir.join("logs"));
 
@@ -285,6 +340,8 @@ pub fn run() {
             commands::settings::set_ocr_max_image_dimension,
             commands::settings::set_ocr_preprocess_mode,
             commands::settings::open_pdf_externally,
+            commands::watermark::detect_watermarks,
+            commands::watermark::remove_watermarks,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

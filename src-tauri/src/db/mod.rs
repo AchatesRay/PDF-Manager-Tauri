@@ -162,6 +162,8 @@ pub const SETTING_PDF_READER: &str = "pdf_reader_path";
 pub const SETTING_OCR_MAX_IMAGE_DIMENSION: &str = "ocr_max_image_dimension";
 /// OCR 预处理模式：auto / off / on（T6 可配置预处理，默认 auto）
 pub const SETTING_OCR_PREPROCESS_MODE: &str = "ocr_preprocess_mode";
+/// 采购内容模式每份最多 OCR 页数（0 表示不限额）；默认 60 由调用方常量兜底。
+pub const SETTING_PROCUREMENT_MAX_PAGES: &str = "procurement_max_pages";
 /// 当前启用的 OCR 模型：mobile / server / lite，或 "disabled"（全部禁用）
 /// 未设置时默认 mobile；旧版本存下的 "balanced" 读取时按 mobile 处理
 pub const SETTING_OCR_ACTIVE_MODEL: &str = "ocr_active_model";

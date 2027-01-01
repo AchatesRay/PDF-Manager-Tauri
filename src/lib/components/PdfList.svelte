@@ -223,6 +223,7 @@
             status = 'done';
             if (prevPhase === 'full_processing') indexState = 'full_ready';
             else if (prevPhase === 'key_pages_processing') indexState = 'key_pages_ready';
+            else if (prevPhase === 'procurement_processing') indexState = 'procurement_ready';
             else indexState = 'full_ready';
           }
           const indexedPages = progress.processed_pages;
@@ -238,6 +239,17 @@
         });
         return changed ? next : list;
       });
+
+      // 采购模式未定位到采购段：不自动转全量，弹出关键页地图让用户选择
+      // 「全量 OCR / 重新定位采购段 / 手动勾选页面补扫」。
+      if (
+        prevPhase === 'procurement_processing' &&
+        progress.status === 'done' &&
+        progress.message?.includes('未定位到采购内容段')
+      ) {
+        keyPageMapPdfId.set(progress.pdf_id);
+        showKeyPageMap.set(true);
+      }
 
       const stillActive = Array.from(get(indexProgress).values()).some(
         p => p.status === 'processing' || p.status === 'analyzing' || p.status === 'queued'

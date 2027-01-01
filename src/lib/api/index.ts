@@ -17,9 +17,9 @@ export interface PdfInfo {
   pdf_type: 'text' | 'scanned' | 'mixed';
   status: 'pending' | 'processing' | 'done' | 'error';
   progress?: number;
-  /** 索引模式：full / key_page */
+  /** 索引模式：full / key_page / procurement */
   index_mode?: string;
-  /** 索引状态：not_started / analyzing / key_pages_ready / full_ready / partial_error / cancelled ... */
+  /** 索引状态：not_started / analyzing / key_pages_ready / procurement_ready / procurement_unlocated / full_ready / partial_error / cancelled ... */
   index_state?: string;
   /** 可搜索页数 */
   indexed_pages?: number;
@@ -155,6 +155,12 @@ export interface IndexCoverage {
   searchable_percent: number;
   ocr_coverage_percent: number;
   notice: string | null;
+  /** 采购模式：是否定位到采购段（非采购模式为 null） */
+  procurement_located?: boolean | null;
+  /** 采购模式：是否因预算上限停止 */
+  procurement_budget_limited?: boolean | null;
+  /** 采购模式：当前生效的每份最多 OCR 页数（0=不限额） */
+  procurement_max_pages?: number | null;
 }
 
 export interface IndexProgress {
@@ -193,6 +199,15 @@ export interface DocNodeInfo {
   printed_page_start: number | null;
 }
 
+export interface ProcurementSegmentInfo {
+  start_page: number;
+  end_page: number;
+  kind: string;
+  kind_label: string;
+  anchor_title: string;
+  ocr_pages: number;
+}
+
 export interface KeyPageMap {
   pdf_id: number;
   filename: string;
@@ -202,6 +217,10 @@ export interface KeyPageMap {
   coverage: IndexCoverage;
   pages: KeyPageInfo[];
   nodes: DocNodeInfo[];
+  procurement_located: boolean | null;
+  procurement_budget_limited: boolean | null;
+  procurement_max_pages: number | null;
+  procurement_segments: ProcurementSegmentInfo[];
 }
 
 export interface SupplementPage {
@@ -220,7 +239,7 @@ export interface ExpandedSearchResponse {
 /** 启动关键页优先索引（异步，进度通过 index-progress 事件推送） */
 export async function startIndex(
   pdfId: number,
-  mode: 'auto' | 'key_page' | 'full' = 'auto',
+  mode: 'auto' | 'key_page' | 'full' | 'procurement' = 'auto',
   force: boolean = false
 ): Promise<void> {
   return invoke('start_index', { pdfId, mode, force });
@@ -453,4 +472,45 @@ export async function renderPdfPage(
   format: PdfRenderFormat = 'png'
 ): Promise<string> {
   return invoke('render_pdf_page', { pdfId, pageNum, maxDimension, format });
+}
+
+// Watermark API（独立水印处理窗口使用）
+export interface WatermarkCandidate {
+  id: string;
+  kind: 'text' | 'artifact' | 'annotation' | 'xobject' | 'image' | string;
+  label: string;
+  detail: string;
+  pages: number[];
+  occurrences: number;
+  confidence: number;
+  auto_selected: boolean;
+  removable: boolean;
+}
+
+export interface WatermarkReport {
+  pdf_id: number;
+  filename: string;
+  page_count: number;
+  candidates: WatermarkCandidate[];
+  notes: string[];
+}
+
+export interface WatermarkRemovalResult {
+  pdf_id: number;
+  removed_candidates: number;
+  removed_occurrences: number;
+  modified_pages: number;
+  cleared_index_pages: number;
+  warnings: string[];
+}
+
+export async function detectWatermarks(pdfId: number): Promise<WatermarkReport> {
+  return invoke('detect_watermarks', { pdfId });
+}
+
+export async function removeWatermarks(
+  pdfId: number,
+  candidateIds: string[]
+): Promise<WatermarkRemovalResult> {
+  return invoke('remove_watermarks', { pdfId, candidateIds });
 }

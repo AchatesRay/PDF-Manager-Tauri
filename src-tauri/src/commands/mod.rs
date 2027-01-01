@@ -5,3 +5,4 @@ pub mod ocr;
 pub mod pdf;
 pub mod search;
 pub mod settings;
+pub mod watermark;

@@ -1,5 +1,8 @@
 # MEMORY.md
 
+- [m34] 合同采购内容调研（2027-01-01）：257 份中 172 纯扫描/5965 扫描页，书签仅 4 份；采购内容=报价清单表+技术规范/需求连续段，大合同技术规范占 50%–73%，只识别采购段可省约 10%–35%；表格线检测不可靠，旋转表格页（s05 P37、s06 P35–P52）须先转正。 @(2027-01-01)
+- [m35] 水印处理（2027-01-01）：独立窗口 `watermark`（`watermark.html`）+ 菜单 `tools_watermark`，不碰主界面；后端 `services/watermark_service.rs`（lopdf 解析内容流/批注/Artifact/OCG/XObject）原地删除，命令 `detect_watermarks`/`remove_watermarks`，替 @(2027-01-01)
+- [m36] 采购内容模式已落地（2027-01-01）：IndexMode::Procurement + IndexState::{procurement_processing,procurement_ready,procurement_unlocated}；新模块 services/procurement_roles.rs（锚点/段界/页眉去重）与 procurement_locator.rs（探针定位/6 @(2027-01-01)
 - [m21] 关键页优先改造口径（2026-12-30）：schema v7 + 独立 start_index/get_index_coverage/get_key_page_map/set_page_key/ocr_page/search_with_expansion 命令；旧 start_ocr 保留为兼容全量路径。 @(2026-12-30)
 - [m22] pdfium 原生文本/书签/视觉体检必须经 PdfService 唯一 worker 线程（禁止新线程 new Pdfium）；原生文本写 pdf_pages.ocr_text 并用 text_source/coverage_state 区分来源。 @(2026-12-30)
 - [m23] 关键页默认：≤12 页全量；>12 页 key_page 模式，必选页（封面/目录/签章/附件/关键条款/手动）不占预算，其余预算 max(6,min(ceil(8%*N),24))；跳过页不得标 done 伪装完成。 @(2026-12-30)
@@ -25,9 +28,3 @@
 - [m10] 持 Mutex 期间回调重取同一把锁会自死锁（add_pdf → get_pdfs_dir）；持锁回调前先 drop(conn)。 @(2026-10-31)
 - [m11] pdf-extract 对真实 PDF 会 panic（Identity-H assert）；只能经 PdfService::extract_text（catch_unwind 兜底），新代码不得绕过。 @(2026-10-31)
 - [m12] Tauri 同步命令串行：start_ocr 不得在命令内跑完整队列，否则全部 IPC 冻结；须交独立工作线程并加 fail_fast_worker + catch_unwind。 @(2026-10-31)
-- [m13] pdfium 二次初始化会永久死锁（每次 new 都 FPDF_InitLibrary）；全进程唯一渲染线程、FPDF_InitLibrary 只调一次，单测 test_render_across_threads_no_deadlock。 @(2026-10-31)
-- [m14] OCR 分块只做全宽横带（1200 / 重叠 0.25）；整数 floor 丢条带、2D 方块截断宽行（NewTokenBeta 根因）；去重包围盒大者胜。 @(2026-10-31)
-- [m15] 中文搜索索引 v6 = jieba 整词 + 单字 + bigram；索引版本升级必须 refill_index_from_db 回填，否则老用户搜索静默变空。 @(2026-10-31)
-- [m16] OCR 队列已持久化（T4）：启动 restore_persisted_queue 做崩溃恢复；TaskQueue 仍纯内存，DB 访问只在 commands 层。 @(2026-10-31)
-- [m17] 断言 Tauri invoke 错误用 e.message；JSON.stringify(new Error(...)) 得到 {}。 @(2026-10-31)
-- [m18] 本机无 Rust/MSVC 工具链：改 src-tauri 后只能 npm run build 验证前端，编译需另找有工具链机器。 @(2026-10-31)

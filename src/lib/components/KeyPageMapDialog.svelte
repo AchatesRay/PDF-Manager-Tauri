@@ -15,7 +15,7 @@
     startIndex,
     cancelIndexJob,
   } from '../api';
-  import type { KeyPageMap, KeyPageInfo } from '../api';
+  import type { KeyPageMap, KeyPageInfo, ProcurementSegmentInfo } from '../api';
 
   let map: KeyPageMap | null = null;
   let selected: KeyPageInfo | null = null;
@@ -93,14 +93,28 @@
     }
   }
 
-  async function start(mode: 'auto' | 'key_page' | 'full', force: boolean) {
+  async function start(mode: 'auto' | 'key_page' | 'full' | 'procurement', force: boolean) {
     if (!map) return;
     try {
       await startIndex(map.pdf_id, mode, force);
-      notice = mode === 'full' ? '已启动全量索引（后台执行）' : '已启动关键页索引（后台执行）';
+      notice =
+        mode === 'full'
+          ? '已启动全量索引（后台执行）'
+          : mode === 'procurement'
+            ? '已启动采购内容索引（后台执行）'
+            : '已启动自动索引（后台执行）';
     } catch (e) {
       notice = '启动失败: ' + e;
     }
+  }
+
+  function selectSegment(seg: ProcurementSegmentInfo) {
+    if (!map) return;
+    const page =
+      map.pages.find(
+        p => p.page_number >= seg.start_page && p.page_number <= seg.end_page && p.coverage_state === 'ocr'
+      ) ?? map.pages.find(p => p.page_number === seg.start_page);
+    if (page) selectPage(page);
   }
 
   async function cancel() {
@@ -137,11 +151,44 @@
       case 'analyzing': return '分析中';
       case 'key_pages_processing': return '关键页处理中';
       case 'key_pages_ready': return '关键页就绪';
+      case 'procurement_processing': return '采购内容处理中';
+      case 'procurement_ready': return '采购内容就绪';
+      case 'procurement_unlocated': return '未定位采购段';
       case 'full_processing': return '全量处理中';
       case 'full_ready': return '全量就绪';
       case 'partial_error': return '部分完成';
       case 'cancelled': return '已取消';
       default: return state;
+    }
+  }
+
+  function modeLabel(mode: string): string {
+    switch (mode) {
+      case 'full': return '全量';
+      case 'procurement': return '采购内容（按段）';
+      default: return '关键页优先';
+    }
+  }
+
+  function phaseLabel(phase: string): string {
+    switch (phase) {
+      case 'procurement_processing': return '采购内容定位/识别';
+      case 'key_pages_processing': return '关键页处理';
+      case 'full_processing': return '全量处理';
+      case 'supplement': return '单页补扫';
+      default: return phase;
+    }
+  }
+
+  function reasonLabel(reason: string): string {
+    switch (reason) {
+      case 'procurement_budget_cap': return '已达采购预算上限';
+      case '非采购页': return '非采购页（采购模式）';
+      case '采购段待补扫': return '采购段待补扫';
+      default:
+        if (reason.startsWith('采购段:')) return '采购段：' + reason.slice(4);
+        if (reason.startsWith('锚点:')) return '锚点：' + reason.slice(3);
+        return reason;
     }
   }
 
@@ -177,12 +224,12 @@
             <div class="map-sub">
               <span class="filename" title={map.filename}>{map.filename}</span>
               <span class="state-tag">{stateLabel(map.index_state)}</span>
-              <span class="state-tag">{map.index_mode === 'full' ? '全量' : '关键页优先'}</span>
+              <span class="state-tag">{modeLabel(map.index_mode)}</span>
             </div>
           {/if}
         </div>
         <div class="head-actions">
-          <button class="btn" on:click={() => start('auto', false)}>关键页索引</button>
+          <button class="btn" on:click={() => start('auto', false)}>自动索引</button>
           <button class="btn" on:click={() => start('full', true)}>全量重索引</button>
           <button class="btn warn" on:click={cancel}>取消任务</button>
           <button class="btn close" on:click={close}>关闭</button>
@@ -207,9 +254,26 @@
         {#if map.coverage.notice}
           <div class="notice">{map.coverage.notice}</div>
         {/if}
+        {#if map.index_mode === 'procurement' && map.index_state === 'procurement_unlocated'}
+          <div class="notice procurement-banner">
+            <span>未定位到采购内容段（报价/清单表或技术规范），扫描页尚未 OCR。可直接全量 OCR，或先在左侧页面“标记关键页”再逐页补扫。</span>
+            <div class="banner-actions">
+              <button class="btn primary" on:click={() => start('full', false)}>全量 OCR</button>
+              <button class="btn" on:click={() => start('procurement', false)}>重新定位采购段</button>
+            </div>
+          </div>
+        {:else if map.index_mode === 'procurement' && map.procurement_budget_limited && map.coverage.pending_scan_pages > 0}
+          <div class="notice procurement-banner">
+            <span>已识别 {map.procurement_segments.length} 个采购段；受每份最多 {map.procurement_max_pages ?? '—'} 页预算限制，仍有 {map.coverage.pending_scan_pages} 个扫描页待补扫。</span>
+            <div class="banner-actions">
+              <button class="btn primary" on:click={() => start('procurement', false)}>继续识别剩余页面</button>
+              <button class="btn" on:click={() => start('full', true)}>全量重索引</button>
+            </div>
+          </div>
+        {/if}
         {#if currentProgress && (currentProgress.status === 'processing' || currentProgress.status === 'analyzing')}
           <div class="progress-line">
-            {currentProgress.phase} · {currentProgress.current}/{currentProgress.total} · 已可搜索 {currentProgress.processed_pages}/{currentProgress.total_pages}
+            {phaseLabel(currentProgress.phase)} · {currentProgress.current}/{currentProgress.total} · 已可搜索 {currentProgress.processed_pages}/{currentProgress.total_pages}
           </div>
         {/if}
         {#if notice}
@@ -218,6 +282,18 @@
 
         <div class="map-body">
           <div class="pages-pane">
+            {#if map.index_mode === 'procurement' && map.procurement_segments.length > 0}
+              <div class="pane-title">采购段（{map.procurement_segments.length}）</div>
+              <div class="segments-list">
+                {#each map.procurement_segments as seg}
+                  <button class="segment-row" on:click={() => selectSegment(seg)} title={seg.anchor_title}>
+                    <span class="seg-kind">{seg.kind_label}</span>
+                    <span class="seg-title">{seg.anchor_title}</span>
+                    <span class="seg-range">p.{seg.start_page}–{seg.end_page} · {seg.ocr_pages} 页</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
             <div class="pane-title">页面覆盖度（{map.pages.length} 页）</div>
             <div class="page-grid">
               {#each map.pages as page (page.page_number)}
@@ -263,7 +339,7 @@
                 <div class="detail-row"><span>章节</span><b>{selected.section_path}</b></div>
               {/if}
               {#if selected.reasons.length > 0}
-                <div class="detail-row"><span>原因</span><b>{selected.reasons.join('、')}</b></div>
+                <div class="detail-row"><span>原因</span><b>{selected.reasons.map(reasonLabel).join('、')}</b></div>
               {/if}
               <div class="detail-row"><span>字数</span><b>{selected.char_count}</b></div>
               {#if selected.preview}
@@ -420,6 +496,69 @@
     border-bottom-color: #bfdbfe;
   }
 
+  .procurement-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    color: #92400e;
+    background: #fffbeb;
+  }
+
+  .banner-actions {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .segments-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-bottom: 12px;
+  }
+
+  .segment-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 5px 8px;
+    border: 1px solid var(--border, #e5e7eb);
+    border-radius: 6px;
+    background: var(--bg-secondary, #fff);
+    color: var(--text-primary, #1f2937);
+    font-size: 11px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .segment-row:hover {
+    border-color: var(--accent, #3b82f6);
+  }
+
+  .seg-kind {
+    flex-shrink: 0;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: #dbeafe;
+    color: #1e40af;
+  }
+
+  .seg-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .seg-range {
+    flex-shrink: 0;
+    color: var(--text-muted, #6b7280);
+  }
+
   .progress-line {
     padding: 6px 16px;
     font-size: 11px;
@@ -451,6 +590,10 @@
 
   .nodes-title {
     margin-top: 16px;
+  }
+
+  .segments-list + .pane-title {
+    margin-top: 2px;
   }
 
   .page-grid {

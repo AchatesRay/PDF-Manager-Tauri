@@ -26,8 +26,11 @@
     switch (state) {
       case 'analyzing': return '分析中';
       case 'key_pages_processing': return '关键页处理中';
+      case 'procurement_processing': return '采购定位中';
       case 'full_processing': return '处理中';
       case 'key_pages_ready': return `关键页 ${indexed}/${total}`;
+      case 'procurement_ready': return `采购可搜 ${indexed}/${total}`;
+      case 'procurement_unlocated': return '未定位采购段';
       case 'full_ready': return `可搜 ${indexed}/${total}`;
       case 'partial_error': return `部分完成 ${indexed}/${total}`;
       case 'cancelled': return '已取消';
