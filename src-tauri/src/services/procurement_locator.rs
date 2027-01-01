@@ -16,7 +16,7 @@ use image::{imageops, DynamicImage, GenericImageView, GrayImage};
 use crate::models::ProcurementSegmentInfo;
 use crate::services::procurement_roles::{
     anchor_line_is_heading, cjk_char_count, detect_anchor, first_content_line, is_stop_boundary,
-    normalize_line, strip_repeated_header_lines, AnchorHit, ProcurementKind,
+    strip_repeated_header_lines, AnchorHit, ProcurementKind,
 };
 
 /// 扫描件首页固定 OCR 窗口：合同标的/产品清单常出现在 P1–P3。

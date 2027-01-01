@@ -2439,7 +2439,8 @@ fn plan_page_removal(
         }
     }
     for d in &parsed.xobject_draws {
-        if selected.contains(&d.candidate_id) {
+        let candidate_id = xobject_candidate_id(d.meta.id);
+        if selected.contains(&candidate_id) {
             let inside_selected_range = ranges
                 .iter()
                 .any(|(s, e)| d.op_index >= *s && d.op_index <= *e);
