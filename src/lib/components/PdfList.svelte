@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { pdfList, selectedPdfId, selectedFolderId, isLoading, selectedPdfPath, selectedPdfPageCount, ocrProgress, indexProgress, indexRevision, folders, ocrModelStatus, ocrQueue, searchResults, filenameSearchResults, pageHighlight, revealPdfId, showKeyPageMap, keyPageMapPdfId } from '../stores';
+  import { pdfList, selectedPdfId, selectedFolderId, isLoading, selectedPdfPath, selectedPdfPageCount, ocrProgress, indexProgress, indexRevision, folders, ocrModelStatus, ocrQueue, searchResults, filenameSearchResults, pageHighlight, revealPdfId, showKeyPageMap, keyPageMapPdfId, showSearchResults, searchMode, searchRevision } from '../stores';
   import { getPdfList, addPdf, deletePdf, getPdfDetail, startIndex, getOcrStatus, getOcrQueueStatus, cancelOcrTask, cancelIndexJob, movePdfs, getFolders, importPdfFolder } from '../api';
-  import type { FolderImportProgress, IndexProgress } from '../api';
+  import type { FolderImportProgress, IndexProgress, PdfInfo } from '../api';
   import { onMount, tick } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { open, message } from '@tauri-apps/plugin-dialog';
@@ -515,16 +515,72 @@
     return ids;
   }
 
-  $: filteredPdfs = $selectedFolderId === null
+  // 未搜索时按左侧当前目录（含子目录）显示；搜索激活时只显示与搜索结果相关的文件。
+  $: folderPdfs = $selectedFolderId === null
     ? $pdfList
     : $pdfList.filter(p => getAllFolderIds($selectedFolderId!).includes(p.folder_id ?? 0));
+
+  $: searchPdfs = (() => {
+    if (!$showSearchResults) return [];
+    const pdfById = new Map($pdfList.map(p => [p.id, p]));
+    const seen = new Set<number>();
+    const matched: PdfInfo[] = [];
+
+    if ($searchMode === 'content') {
+      // 内容结果是页级命中：按首次出现顺序对 PDF 去重，和底部结果面板保持同序。
+      for (const result of $searchResults) {
+        if (seen.has(result.pdf_id)) continue;
+        seen.add(result.pdf_id);
+        const pdf = pdfById.get(result.pdf_id);
+        if (pdf) matched.push(pdf);
+      }
+      return matched;
+    }
+
+    // 文件名结果本身就是 PDF 列表：用最新 pdfList 覆盖旧快照中的状态字段。
+    for (const resultPdf of $filenameSearchResults) {
+      if (seen.has(resultPdf.id)) continue;
+      seen.add(resultPdf.id);
+      matched.push(pdfById.get(resultPdf.id) ?? resultPdf);
+    }
+    return matched;
+  })();
+
+  $: filteredPdfs = $showSearchResults ? searchPdfs : folderPdfs;
+
+  // 搜索/目录上下文变化时清除旧选择，避免批量操作误伤已不在列表里的文件。
+  let lastListContext = '';
+  $: {
+    const context = `${$showSearchResults ? 'search' : 'folder'}|${$searchMode}|${$searchRevision}|${$selectedFolderId ?? 'all'}`;
+    if (context !== lastListContext) {
+      lastListContext = context;
+      selectedIds = [];
+    }
+  }
+
+  // 列表内容因删除、刷新或搜索变化而减少时，只保留仍然可见的选中项。
+  $: reconcileSelection(filteredPdfs);
+  function reconcileSelection(pdfs: PdfInfo[]) {
+    if (selectedIds.length === 0) return;
+    const visibleIds = new Set(pdfs.map(p => p.id));
+    const next = selectedIds.filter(id => visibleIds.has(id));
+    if (next.length !== selectedIds.length) {
+      selectedIds = next;
+    }
+  }
 </script>
 
 <div class="pdf-list">
   <div class="list-header">
     <span class="list-title">
-      PDF 文件
-      <span class="count">{filteredPdfs.length} 个文档</span>
+      {#if $showSearchResults}
+        搜索结果
+        <span class="count">{filteredPdfs.length} 个相关文档</span>
+        <span class="search-mode-tag">{$searchMode === 'content' ? '内容匹配' : '文件名匹配'}</span>
+      {:else}
+        PDF 文件
+        <span class="count">{filteredPdfs.length} 个文档</span>
+      {/if}
     </span>
     <div class="header-actions">
       <!-- OCR 模型状态和重新检测按钮 -->
@@ -555,7 +611,7 @@
         class="add-btn"
         class:active-toggle={selectionMode}
         on:click={toggleSelectionMode}
-        disabled={filteredPdfs.length === 0}
+        disabled={!selectionMode && filteredPdfs.length === 0}
         title="批量管理"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -583,7 +639,7 @@
   <!-- 批量操作栏 -->
   {#if selectionMode}
     <div class="batch-bar">
-      <button class="batch-btn" on:click={selectAll} disabled={isBatchWorking}>全选</button>
+      <button class="batch-btn" on:click={selectAll} disabled={isBatchWorking}>{$showSearchResults ? '全选结果' : '全选'}</button>
       <button class="batch-btn" on:click={clearSelection} disabled={isBatchWorking || selectedIds.length === 0}>清空</button>
       <span class="batch-count">已选 {selectedIds.length} 项</span>
       <div class="batch-spacer"></div>
@@ -604,8 +660,13 @@
         <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
         <polyline points="14 2 14 8 20 8"/>
       </svg>
-      <p>暂无 PDF 文件</p>
-      <span>选择文件夹后点击"添加"导入文档</span>
+      {#if $showSearchResults}
+        <p>未找到相关文件</p>
+        <span>当前{$searchMode === 'content' ? '内容' : '文件名'}搜索没有匹配的 PDF，可修改关键词或清除搜索</span>
+      {:else}
+        <p>暂无 PDF 文件</p>
+        <span>选择文件夹后点击"添加"导入文档</span>
+      {/if}
     </div>
   {:else}
     <ul class="list" bind:this={listElement}>
@@ -691,6 +752,15 @@
     font-size: 11px;
     font-weight: 400;
     color: var(--text-muted, #9ca3af);
+  }
+
+  .search-mode-tag {
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--accent, #3b82f6);
+    background: var(--accent-soft, #eff6ff);
+    padding: 1px 6px;
+    border-radius: 3px;
   }
 
   .header-actions {

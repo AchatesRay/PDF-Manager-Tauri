@@ -2,7 +2,9 @@
 
 > 跨会话交接入口。每次整体重写，只反映当前待办，不累加历史。
 
-## 当前状态（2026-12-30）
+## 当前状态（2027-01-01）
+
+搜索时 PDF 列表过滤与批量管理已实现前端改造（`src/lib/components/PdfList.svelte`，方案见 `docs/optimization/search-result-pdf-list-batch.md`）；`npx tsc --noEmit`、`npm run build` 通过，待桌面界面人工验收。
 
 关键页改造（`bd59771` 拉取后）首次实测：自动化 L1–L3 修复后全绿，L5 仅完成开发版后端启动冒烟。详见 `Output/key-page-test/测试执行报告-2026-12-30.md`（过程产物不入库）。
 
@@ -15,6 +17,7 @@
 
 ## 待办
 
+- [ ] 搜索列表过滤与批量管理：桌面环境人工验收（内容/文件名搜索只显示相关文件、无结果空态、全选结果、批量 OCR/移动/删除、清空搜索恢复目录列表）。
 - [ ] 关键页 L5：在正常桌面环境复测开发版窗口能否创建；若 WebView2 0x800700AA 仍现，排查占用后按测试计划走 12 步核心流程。
 - [ ] 关键页 L5/L4：补齐 D1–D13 夹具（需真正纯扫描图片 PDF 或合成样张），跑完 36 条手工用例；把 L4 集成测试正式落到仓库并记录结果。
 - [ ] 关键页 L6：定基准机器与可重复夹具后测 8 项性能指标。
@@ -28,7 +31,8 @@
 
 ## 接手指引
 
-- 本轮修复集中在 `src-tauri/src/commands/index.rs`、`src-tauri/src/lib.rs`、`src-tauri/src/services/{memory_monitor,native_text,page_selector,pdf_service,toc_parser}.rs`；修改前原件备份在 `Output/key-page-test/backup/`。
+- 搜索列表过滤与批量管理：仅改 `src/lib/components/PdfList.svelte`（原件备份 `Output/搜索列表过滤与批量管理/backup/2027-01-01-PdfList-修改前.svelte`），不改后端/数据库；验收前先跑 `npx tsc --noEmit` 与 `npm run build`。
+- 上一轮修复集中在 `src-tauri/src/commands/index.rs`、`src-tauri/src/lib.rs`、`src-tauri/src/services/{memory_monitor,native_text,page_selector,pdf_service,toc_parser}.rs`；修改前原件备份在 `Output/key-page-test/backup/`。
 - 构建/测试命令（先注入 MSVC 与 cargo PATH）：
   - `call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"`
   - `set PATH=%USERPROFILE%\.cargo\bin;%PATH%`，`cd src-tauri`
