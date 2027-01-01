@@ -682,7 +682,7 @@ fn move_pdfs_blocking(
         };
 
         let mut rows = Vec::new();
-        for pid in &pdf_ids {
+        for pid in pdf_ids {
             let row: Option<(i64, Option<i64>, String, String, bool)> = conn
                 .query_row(
                     "SELECT p.id, p.folder_id, p.filename, p.storage_path,

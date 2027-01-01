@@ -210,7 +210,7 @@ fn copy_dir_recursive_progress(
             copied += 1;
             progress.copied_files += 1;
             progress.copied_bytes += size;
-            progress.maybe_emit(Some(from.file_name().to_string_lossy().to_string()));
+            progress.maybe_emit(from.file_name().map(|n| n.to_string_lossy().to_string()));
         }
     }
     Ok(copied)
