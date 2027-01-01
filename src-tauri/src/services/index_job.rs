@@ -8,7 +8,10 @@ use std::sync::Mutex;
 
 #[derive(Default)]
 pub struct IndexRuntime {
+    /// 已占用槽位（含排队中与运行中）：保证同一 PDF 不重入
     active: Mutex<HashSet<i64>>,
+    /// 已入队但尚未开始执行的任务
+    queued: Mutex<HashSet<i64>>,
     cancelled: Mutex<HashSet<i64>>,
     supplement_active: Mutex<HashSet<(i64, i32)>>,
 }
@@ -50,9 +53,33 @@ impl IndexRuntime {
         if let Ok(mut set) = self.active.lock() {
             set.remove(&pdf_id);
         }
+        if let Ok(mut q) = self.queued.lock() {
+            q.remove(&pdf_id);
+        }
         if let Ok(mut c) = self.cancelled.lock() {
             c.remove(&pdf_id);
         }
+    }
+
+    /// 标记任务已入队（仍占用 active 槽位，不可重复 start）。
+    pub fn mark_queued(&self, pdf_id: i64) {
+        if let Ok(mut q) = self.queued.lock() {
+            q.insert(pdf_id);
+        }
+    }
+
+    /// 调度器取出任务开始执行：从 queued 移入 running。
+    pub fn mark_running(&self, pdf_id: i64) {
+        if let Ok(mut q) = self.queued.lock() {
+            q.remove(&pdf_id);
+        }
+    }
+
+    pub fn is_queued(&self, pdf_id: i64) -> bool {
+        self.queued
+            .lock()
+            .map(|q| q.contains(&pdf_id))
+            .unwrap_or(false)
     }
 
     /// 请求取消；返回 false 表示该 PDF 当前没有活动任务。

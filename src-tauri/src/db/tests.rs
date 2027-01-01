@@ -475,6 +475,117 @@ INSERT INTO pdf_pages (pdf_id, page_number, ocr_text, ocr_status) VALUES
 }
 
 #[test]
+fn test_pending_scan_candidate_query_uses_composite_index_without_temp_sort() {
+    let conn = Connection::open_in_memory().unwrap();
+    super::run_schema_and_migrations(&conn).expect("初始化 schema 失败");
+    conn.execute(
+        "INSERT INTO pdfs (id, filename, storage_path) VALUES (1, 'a.pdf', '/x/a.pdf')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pdf_pages (pdf_id, page_number, coverage_state, key_score)
+         VALUES (1, 1, 'pending_scan', 30.0), (1, 2, 'ocr', 0.0)",
+        [],
+    )
+    .unwrap();
+
+    let sql = "SELECT pp.pdf_id, pp.page_number, COALESCE(pp.page_role, 'unknown'),
+                      COALESCE(pp.key_score, 0), COALESCE(pp.key_reasons, '[]'),
+                      COALESCE(pp.section_path, ''), pdfs.filename
+               FROM pdf_pages pp JOIN pdfs ON pdfs.id = pp.pdf_id
+               WHERE pp.coverage_state = 'pending_scan'
+                 AND (?1 IS NULL OR pdfs.folder_id = ?1)
+                 AND (?2 IS NULL OR pp.pdf_id = ?2)
+               ORDER BY pp.key_score DESC, pp.pdf_id ASC, pp.page_number ASC
+               LIMIT 200";
+    let mut stmt = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", sql))
+        .unwrap();
+    let details: Vec<String> = stmt
+        .query_map(params![None::<i64>, None::<i64>], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    let plan = details.join("\n");
+    assert!(
+        plan.contains("idx_pages_pending_candidates"),
+        "候选查询应命中复合索引，实际计划:\n{}",
+        plan
+    );
+    assert!(
+        !plan.to_uppercase().contains("TEMP B-TREE"),
+        "候选查询不应再做临时排序，实际计划:\n{}",
+        plan
+    );
+}
+
+#[test]
+fn test_startup_migrations_cleanup_orphan_index_tables_keep_live_rows() {
+    let conn = Connection::open_in_memory().unwrap();
+    super::run_schema_and_migrations(&conn).expect("初始化 schema 失败");
+    conn.execute_batch(
+        r#"
+INSERT INTO pdfs (id, filename, storage_path) VALUES (1, 'orphan.pdf', '/x/1.pdf');
+INSERT INTO pdfs (id, filename, storage_path) VALUES (2, 'live.pdf', '/x/2.pdf');
+INSERT INTO pdf_pages (pdf_id, page_number, ocr_text, ocr_status) VALUES (2, 1, 'ok', 'done');
+INSERT INTO doc_nodes (id, pdf_id, title) VALUES (10, 1, 'orphan-node'), (20, 2, 'live-node');
+INSERT INTO doc_chunks (pdf_id, node_id, chunk_type, page_start, page_end, text)
+    VALUES (1, 10, 'child', 1, 1, 'orphan-chunk'), (2, 20, 'child', 1, 1, 'live-chunk');
+INSERT INTO analysis_jobs (id, pdf_id, job_type) VALUES (100, 1, 'index'), (200, 2, 'index');
+INSERT INTO analysis_job_pages (job_id, page_number) VALUES (100, 1), (200, 1);
+INSERT INTO pdf_visual_cache (pdf_id, page_number, ink_ratio, red_ratio) VALUES (1, 1, 0.1, 0.0), (2, 1, 0.2, 0.0);
+-- 模拟旧版 delete_pdf 只删主表留下孤儿行
+DELETE FROM pdfs WHERE id = 1;
+"#,
+    )
+    .unwrap();
+
+    super::run_schema_and_migrations(&conn).expect("启动迁移不应失败");
+
+    for (table, where_sql) in [
+        ("pdf_pages", "pdf_id = 1"),
+        ("doc_nodes", "pdf_id = 1"),
+        ("doc_chunks", "pdf_id = 1"),
+        ("analysis_jobs", "pdf_id = 1"),
+        ("analysis_job_pages", "job_id = 100"),
+        ("pdf_visual_cache", "pdf_id = 1"),
+    ] {
+        let orphan: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {} WHERE {}", table, where_sql),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan, 0, "{} 的孤儿行应被清理", table);
+    }
+    // 存活 PDF 的数据不得误删
+    let (pages, nodes, chunks, jobs, job_pages, visual_cache): (i64, i64, i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM pdf_pages WHERE pdf_id = 2),
+                (SELECT COUNT(*) FROM doc_nodes WHERE pdf_id = 2),
+                (SELECT COUNT(*) FROM doc_chunks WHERE pdf_id = 2),
+                (SELECT COUNT(*) FROM analysis_jobs WHERE pdf_id = 2),
+                (SELECT COUNT(*) FROM analysis_job_pages WHERE job_id = 200),
+                (SELECT COUNT(*) FROM pdf_visual_cache WHERE pdf_id = 2)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .unwrap();
+    assert_eq!((pages, nodes, chunks, jobs, job_pages, visual_cache), (1, 1, 1, 1, 1, 1));
+
+    // P2-2 缓存指纹列在新库/旧库迁移后均存在
+    conn.query_row(
+        "SELECT visual_cache_mtime_ns, visual_cache_size FROM pdfs LIMIT 1",
+        [],
+        |_| Ok(()),
+    )
+    .expect("pdfs 应包含视觉缓存指纹列");
+}
+
+#[test]
 fn test_checkpoint_wal_returns_ok() {
     // 内存库无 WAL 文件，PRAGMA 仍返回 (0, -1, -1)；验证语句与三元组解码可用。
     let conn = Connection::open_in_memory().unwrap();

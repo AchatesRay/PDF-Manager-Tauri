@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS pdfs (
     indexed_pages INTEGER DEFAULT 0,
     key_pages INTEGER DEFAULT 0,
     analysis_version INTEGER DEFAULT 0,
+    -- P2-2：视觉信号持久化缓存指纹（文件 mtime 纳秒 + 字节数），文件未变则复用
+    visual_cache_mtime_ns INTEGER,
+    visual_cache_size INTEGER,
     error_message TEXT,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -63,6 +66,15 @@ CREATE TABLE IF NOT EXISTS pdf_pages (
     pipeline_version INTEGER DEFAULT 0,
     printed_page INTEGER,
     FOREIGN KEY (pdf_id) REFERENCES pdfs(id) ON DELETE CASCADE
+);
+
+-- P2-2：视觉体检信号持久化缓存（只存无可用原生文本的页；文件未变时免重复 320px 渲染）
+CREATE TABLE IF NOT EXISTS pdf_visual_cache (
+    pdf_id INTEGER NOT NULL,
+    page_number INTEGER NOT NULL,
+    ink_ratio REAL NOT NULL DEFAULT 0,
+    red_ratio REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (pdf_id, page_number)
 );
 
 -- 全局设置表
@@ -219,4 +231,28 @@ pub const MIGRATIONS: &[&str] = &[
     // 旧库在 SCHEMA 阶段还没有 index_state / coverage_state 列，提前建索引会导致启动失败。
     "CREATE INDEX IF NOT EXISTS idx_pdfs_index_state ON pdfs(index_state)",
     "CREATE INDEX IF NOT EXISTS idx_pages_coverage ON pdf_pages(coverage_state)",
+    // ===== 性能优化（2027-01-01）：待补扫候选与列表排序复合索引 =====
+    // 先归一化历史 NULL，后续查询才能直接用等值/排序列命中复合索引（去掉 COALESCE）。
+    "UPDATE pdf_pages SET coverage_state = 'unindexed' WHERE coverage_state IS NULL",
+    "UPDATE pdf_pages SET key_score = 0 WHERE key_score IS NULL",
+    // 搜索时 ``coverage_state = 'pending_scan' ORDER BY key_score DESC, pdf_id, page_number``
+    // 可直接走索引范围扫描 + 天然顺序，避免每次 COUNT/TOP 200 全表扫描与临时排序。
+    "CREATE INDEX IF NOT EXISTS idx_pages_pending_candidates ON pdf_pages(coverage_state, key_score DESC, pdf_id ASC, page_number ASC)",
+    // 列表按目录、创建时间倒序查询的覆盖索引（含根级目录查询）。
+    "CREATE INDEX IF NOT EXISTS idx_pdfs_folder_created ON pdfs(folder_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_pdfs_created ON pdfs(created_at DESC)",
+    // 幂等清理历史孤儿行（旧 delete_pdf 未清理 doc_nodes/doc_chunks/analysis_*）。
+    // 先清引用方，再清被引用方；没有子表记录时几乎零成本。
+    "DELETE FROM doc_chunks WHERE pdf_id NOT IN (SELECT id FROM pdfs)",
+    "DELETE FROM doc_nodes WHERE pdf_id NOT IN (SELECT id FROM pdfs)",
+    "DELETE FROM analysis_job_pages WHERE job_id NOT IN (SELECT id FROM analysis_jobs)",
+    "DELETE FROM analysis_jobs WHERE pdf_id NOT IN (SELECT id FROM pdfs)",
+    "DELETE FROM pdf_pages WHERE pdf_id NOT IN (SELECT id FROM pdfs)",
+    "DELETE FROM ocr_queue WHERE pdf_id NOT IN (SELECT id FROM pdfs)",
+    // ===== P2-2：视觉信号持久化缓存（2027-01-01）=====
+    // 新表由 SCHEMA 的 CREATE TABLE IF NOT EXISTS 保证；老库补缓存指纹列。
+    // 未命中/指纹不匹配时自动回退重新计算，不改变正确性。
+    "ALTER TABLE pdfs ADD COLUMN visual_cache_mtime_ns INTEGER",
+    "ALTER TABLE pdfs ADD COLUMN visual_cache_size INTEGER",
+    "DELETE FROM pdf_visual_cache WHERE pdf_id NOT IN (SELECT id FROM pdfs)",
 ];

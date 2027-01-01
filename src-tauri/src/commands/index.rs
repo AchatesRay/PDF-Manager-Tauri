@@ -7,9 +7,9 @@
 //! - 跳过的页绝不写 `ocr_status='done'`，覆盖度由 `coverage_state` 如实表达（m3）；
 //! - 索引写入使用 `replace_pages` 幂等覆盖，避免重复命中。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use tauri::{Emitter, Manager, State};
@@ -30,8 +30,10 @@ use crate::services::native_text::{clean_native_text, extract_printed_page_numbe
 use crate::services::ocr_service::{
     high_res_retry_dimension, ocr_text_score, OcrService, PreprocessMode,
 };
-use crate::services::page_selector::{plan_pages, PageSignal, SelectionInput, SHORT_DOC_PAGE_LIMIT};
-use crate::services::pdf_service::{classify_pdf_type, PdfService};
+use crate::services::page_selector::{
+    plan_pages, PageSignal, SelectionInput, VisualSignal, SHORT_DOC_PAGE_LIMIT,
+};
+use crate::services::pdf_service::{classify_pdf_type, DocumentAnalysis, PdfService};
 use crate::services::query_expander::{
     detect_query_intents, expand_query, retrieval_terms, suggested_page_roles,
 };
@@ -89,14 +91,18 @@ pub fn start_index(
         }
 
         if force.unwrap_or(false) {
-            let conn = db.lock().map_err(|e| format!("数据库锁定失败: {}", e))?;
-            conn.execute("DELETE FROM pdf_pages WHERE pdf_id = ?1", params![pdf_id])
+            let mut conn = db.lock().map_err(|e| format!("数据库锁定失败: {}", e))?;
+            // 清理与状态重置必须原子提交：否则中途失败会留下“页已删、状态未重置”的半清空库。
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("开启 force 清理事务失败: {}", e))?;
+            tx.execute("DELETE FROM pdf_pages WHERE pdf_id = ?1", params![pdf_id])
                 .map_err(|e| format!("清除旧页面结果失败: {}", e))?;
-            conn.execute("DELETE FROM doc_chunks WHERE pdf_id = ?1", params![pdf_id])
+            tx.execute("DELETE FROM doc_chunks WHERE pdf_id = ?1", params![pdf_id])
                 .map_err(|e| format!("清除旧分块失败: {}", e))?;
-            conn.execute("DELETE FROM doc_nodes WHERE pdf_id = ?1", params![pdf_id])
-                .map_err(|e| format!("清除旧结构失败: {}", e))?;
-            conn.execute(
+            tx.execute("DELETE FROM doc_nodes WHERE pdf_id = ?1", params![pdf_id])
+                .map_err(|e| format!("清除旧节点失败: {}", e))?;
+            tx.execute(
                 "UPDATE pdfs SET status = 'pending', index_state = 'not_started',
                      indexed_pages = 0, key_pages = 0, analysis_version = 0,
                      error_message = NULL, updated_at = datetime('now')
@@ -104,6 +110,8 @@ pub fn start_index(
                 params![pdf_id],
             )
             .map_err(|e| format!("重置索引状态失败: {}", e))?;
+            tx.commit()
+                .map_err(|e| format!("提交 force 清理事务失败: {}", e))?;
             drop(conn);
             if let Ok(mut ss) = search_service.lock() {
                 if let Err(e) = ss.delete_pdf(pdf_id as u64) {
@@ -255,12 +263,21 @@ pub fn set_page_key(
     apply_page_key(&conn, pdf_id, page_number, is_key)
 }
 
-/// 取消正在运行的索引任务（协作式取消：在页面边界生效）。
+/// 取消索引任务：
+/// - 仍在队列中：直接出队并立即结算为 cancelled（无需等前序任务跑完）；
+/// - 正在运行：写入协作式取消标记，在当前页边界生效。
 #[tauri::command]
 pub fn cancel_index_job(
     pdf_id: i64,
     index_runtime: State<'_, IndexRuntime>,
+    scheduler: State<'_, IndexScheduler>,
+    app_handle: tauri::AppHandle,
 ) -> Result<bool, String> {
+    if scheduler.cancel_queued(pdf_id) {
+        mark_queued_task_cancelled(&app_handle, pdf_id);
+        index_runtime.finish(pdf_id);
+        return Ok(true);
+    }
     Ok(index_runtime.cancel(pdf_id))
 }
 
@@ -679,7 +696,7 @@ fn collect_pending_candidates(
         .query_row(
             "SELECT COUNT(*)
              FROM pdf_pages pp JOIN pdfs ON pdfs.id = pp.pdf_id
-             WHERE COALESCE(pp.coverage_state, 'unindexed') = 'pending_scan'
+             WHERE pp.coverage_state = 'pending_scan'
                AND (?1 IS NULL OR pdfs.folder_id = ?1)
                AND (?2 IS NULL OR pp.pdf_id = ?2)",
             params![folder_id, pdf_id],
@@ -697,10 +714,10 @@ fn collect_pending_candidates(
                     COALESCE(pp.key_score, 0), COALESCE(pp.key_reasons, '[]'),
                     COALESCE(pp.section_path, ''), pdfs.filename
              FROM pdf_pages pp JOIN pdfs ON pdfs.id = pp.pdf_id
-             WHERE COALESCE(pp.coverage_state, 'unindexed') = 'pending_scan'
+             WHERE pp.coverage_state = 'pending_scan'
                AND (?1 IS NULL OR pdfs.folder_id = ?1)
                AND (?2 IS NULL OR pp.pdf_id = ?2)
-             ORDER BY COALESCE(pp.key_score, 0) DESC, pp.pdf_id ASC, pp.page_number ASC
+             ORDER BY pp.key_score DESC, pp.pdf_id ASC, pp.page_number ASC
              LIMIT 200",
         )
         .map_err(|e| format!("准备待补扫查询失败: {}", e))?;
@@ -808,40 +825,249 @@ fn emit_index_progress(
     );
 }
 
+// ============================================================================
+// 全局索引调度器（P1-1：有界并发，默认 1，可用 PDFM_INDEX_CONCURRENCY=2 调优）
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct IndexTask {
+    pdf_id: i64,
+    requested_mode: Option<IndexMode>,
+}
+
+/// 纯队列状态，便于单元测试入队去重 / 取消 / 运行计数。
+#[derive(Debug, Default)]
+struct SchedulerQueue {
+    queue: VecDeque<IndexTask>,
+    running: usize,
+    workers_started: usize,
+}
+
+impl SchedulerQueue {
+    fn enqueue(&mut self, task: IndexTask) -> bool {
+        if self.queue.iter().any(|t| t.pdf_id == task.pdf_id) {
+            return false;
+        }
+        self.queue.push_back(task);
+        true
+    }
+
+    fn pop(&mut self) -> Option<IndexTask> {
+        let task = self.queue.pop_front()?;
+        self.running += 1;
+        Some(task)
+    }
+
+    fn finish_task(&mut self) {
+        self.running = self.running.saturating_sub(1);
+    }
+
+    fn cancel_queued(&mut self, pdf_id: i64) -> bool {
+        if let Some(pos) = self.queue.iter().position(|t| t.pdf_id == pdf_id) {
+            self.queue.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 进程级索引调度器（Tauri managed state）。
+///
+/// OCR 服务与 pdfium worker 都是单实例，批量索引同时起 N 个线程只会互相争锁并推高内存峰值；
+/// 这里用固定数量 worker 线程按 FIFO 消费任务，默认并发 1，可通过环境变量
+/// `PDFM_INDEX_CONCURRENCY` 配置为 2 做基准对比。
+pub struct IndexScheduler {
+    inner: Mutex<SchedulerQueue>,
+    cv: Condvar,
+    concurrency: usize,
+}
+
+impl IndexScheduler {
+    pub fn new() -> Self {
+        let concurrency = std::env::var("PDFM_INDEX_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 2);
+        Self {
+            inner: Mutex::new(SchedulerQueue::default()),
+            cv: Condvar::new(),
+            concurrency,
+        }
+    }
+
+    /// 入队一个索引任务。返回 false 表示同一 PDF 已在队列中或调度线程启动失败。
+    pub fn enqueue(
+        &self,
+        app_handle: tauri::AppHandle,
+        pdf_id: i64,
+        requested_mode: Option<IndexMode>,
+    ) -> bool {
+        let task = IndexTask {
+            pdf_id,
+            requested_mode,
+        };
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.enqueue(task) {
+            return false;
+        }
+
+        while q.workers_started < self.concurrency {
+            let worker_handle = app_handle.clone();
+            let worker_index = q.workers_started;
+            match std::thread::Builder::new()
+                .name(format!("index-scheduler-{}", worker_index))
+                .spawn(move || index_scheduler_worker_loop(worker_handle))
+            {
+                Ok(_) => {
+                    q.workers_started += 1;
+                    info!("索引调度线程已启动: worker={}", worker_index);
+                }
+                Err(e) => {
+                    error!("启动索引调度线程失败: {}", e);
+                    if q.workers_started == 0 {
+                        // 没有任何消费者：回滚刚入队的任务，调用方会结算为失败
+                        if let Some(pos) = q.queue.iter().position(|t| t.pdf_id == pdf_id) {
+                            q.queue.remove(pos);
+                        }
+                        return false;
+                    }
+                    break;
+                }
+            }
+        }
+        drop(q);
+        self.cv.notify_one();
+        true
+    }
+
+    /// 尝试取消仍在队列中（尚未开始）的任务；成功时已从队列移除。
+    pub fn cancel_queued(&self, pdf_id: i64) -> bool {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        q.cancel_queued(pdf_id)
+    }
+}
+
+fn index_scheduler_worker_loop(app_handle: tauri::AppHandle) {
+    loop {
+        let task = {
+            let scheduler = app_handle.state::<IndexScheduler>();
+            let mut q = scheduler.inner.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(task) = q.pop() {
+                    break task;
+                }
+                q = scheduler.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        execute_index_task(app_handle.clone(), task);
+        // 无论成功、失败还是 panic（已被 execute 捕获），都归还运行计数并继续消费下一个任务
+        let scheduler = app_handle.state::<IndexScheduler>();
+        {
+            let mut q = scheduler.inner.lock().unwrap_or_else(|e| e.into_inner());
+            q.finish_task();
+        }
+    }
+}
+
+fn execute_index_task(app_handle: tauri::AppHandle, task: IndexTask) {
+    let IndexTask {
+        pdf_id,
+        requested_mode,
+    } = task;
+    let runtime = app_handle.state::<IndexRuntime>();
+    runtime.mark_running(pdf_id);
+
+    // 排队期间被取消：不启动任务，直接结算为 cancelled
+    if runtime.is_cancelled(pdf_id) {
+        mark_queued_task_cancelled(&app_handle, pdf_id);
+        runtime.finish(pdf_id);
+        return;
+    }
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_index_job_inner(&app_handle, pdf_id, requested_mode)
+    }));
+    match outcome {
+        Ok(Ok(())) => debug!("索引工作线程正常结束: pdf_id={}", pdf_id),
+        Ok(Err(e)) => {
+            error!("索引工作线程失败: pdf_id={}, {}", pdf_id, e);
+            mark_index_failed(&app_handle, pdf_id, &e);
+        }
+        Err(payload) => {
+            let msg = panic_message(payload.as_ref());
+            error!("索引工作线程 PANIC（已捕获）: pdf_id={}, {}", pdf_id, msg);
+            mark_index_failed(&app_handle, pdf_id, &format!("内部异常: {}", msg));
+        }
+    }
+    runtime.finish(pdf_id);
+}
+
+/// 队列中任务被取消后的统一结算：写 cancelled 状态并发终态事件。
+fn mark_queued_task_cancelled(app_handle: &tauri::AppHandle, pdf_id: i64) {
+    let db = app_handle.state::<Db>();
+    if let Ok(conn) = db.lock() {
+        let _ = conn.execute(
+            "UPDATE pdfs
+             SET status = CASE WHEN status = 'processing' THEN 'pending' ELSE status END,
+                 index_state = 'cancelled', error_message = '索引任务已取消',
+                 updated_at = datetime('now')
+             WHERE id = ?1",
+            params![pdf_id],
+        );
+    }
+    emit_index_progress(
+        app_handle,
+        pdf_id,
+        "cancelled",
+        0,
+        0,
+        0,
+        0,
+        "cancelled",
+        Some("索引任务已取消".to_string()),
+    );
+}
+
 fn spawn_index_worker(
     app_handle: tauri::AppHandle,
     pdf_id: i64,
     requested_mode: Option<IndexMode>,
 ) {
-    // 工作线程需要持有 AppHandle 的克隆；原始句柄留给线程启动失败分支清理占位。
-    let worker_handle = app_handle.clone();
-    let spawned = std::thread::Builder::new()
-        .name(format!("index-worker-{}", pdf_id))
-        .spawn(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_index_job_inner(&worker_handle, pdf_id, requested_mode)
-            }));
-            match outcome {
-                Ok(Ok(())) => debug!("索引工作线程正常结束: pdf_id={}", pdf_id),
-                Ok(Err(e)) => {
-                    error!("索引工作线程失败: pdf_id={}, {}", pdf_id, e);
-                    mark_index_failed(&worker_handle, pdf_id, &e);
-                }
-                Err(payload) => {
-                    let msg = panic_message(payload.as_ref());
-                    error!("索引工作线程 PANIC（已捕获）: pdf_id={}, {}", pdf_id, msg);
-                    mark_index_failed(&worker_handle, pdf_id, &format!("内部异常: {}", msg));
-                }
-            }
-            worker_handle.state::<IndexRuntime>().finish(pdf_id);
-        });
-    match spawned {
-        Ok(_) => info!("索引工作线程已启动: pdf_id={}", pdf_id),
-        Err(e) => {
-            error!("启动索引工作线程失败: pdf_id={}, {}", pdf_id, e);
-            app_handle.state::<IndexRuntime>().finish(pdf_id);
-        }
+    let runtime = app_handle.state::<IndexRuntime>();
+    runtime.mark_queued(pdf_id);
+    // 先发 queued 事件再入队，保证事件顺序一定是 queued → analyzing/processing → 终态
+    emit_index_progress(
+        &app_handle,
+        pdf_id,
+        "queued",
+        0,
+        0,
+        0,
+        0,
+        "queued",
+        Some("已进入索引队列".to_string()),
+    );
+
+    let scheduler = app_handle.state::<IndexScheduler>();
+    if !scheduler.enqueue(app_handle.clone(), pdf_id, requested_mode) {
+        runtime.finish(pdf_id);
+        error!("索引任务入队失败（调度线程不可用或重复入队）: pdf_id={}", pdf_id);
+        emit_index_progress(
+            &app_handle,
+            pdf_id,
+            "error",
+            0,
+            0,
+            0,
+            0,
+            "error",
+            Some("启动索引调度线程失败".to_string()),
+        );
+        return;
     }
+    info!("索引任务已入队: pdf_id={}, mode={:?}", pdf_id, requested_mode);
 }
 
 /// 启动时收集上次进程异常退出时仍处于 running 的索引任务。
@@ -1196,6 +1422,114 @@ fn ocr_page_core(
     })
 }
 
+/// P2-2：PDF 文件指纹（mtime 纳秒 + 字节数）；读取失败返回 None，缓存自动失效。
+fn pdf_visual_fingerprint(path: &Path) -> Option<(i64, i64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    Some((mtime_ns, meta.len() as i64))
+}
+
+/// P2-2：仅当 pdfs 中记录的指纹与当前文件一致时，返回缓存的视觉信号。
+/// 未命中/部分命中时调用方自动回退到逐页视觉体检，不改变结果正确性。
+fn load_visual_cache_if_valid(
+    conn: &Connection,
+    pdf_id: i64,
+    fingerprint: Option<(i64, i64)>,
+) -> Option<HashMap<u32, VisualSignal>> {
+    let (mtime_ns, size) = fingerprint?;
+    let cached_fp: Option<(Option<i64>, Option<i64>)> = conn
+        .query_row(
+            "SELECT visual_cache_mtime_ns, visual_cache_size FROM pdfs WHERE id = ?1",
+            params![pdf_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let (cached_mtime, cached_size) = cached_fp?;
+    if cached_mtime != Some(mtime_ns) || cached_size != Some(size) {
+        return None;
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT page_number, ink_ratio, red_ratio
+             FROM pdf_visual_cache WHERE pdf_id = ?1",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(params![pdf_id], |row| {
+            Ok((
+                row.get::<_, i32>(0)?,
+                row.get::<_, f32>(1)?,
+                row.get::<_, f32>(2)?,
+            ))
+        })
+        .ok()?;
+    let mut map: HashMap<u32, VisualSignal> = HashMap::new();
+    for row in rows.flatten() {
+        let (page, ink_ratio, red_ratio) = row;
+        if page > 0 {
+            map.insert(page as u32, VisualSignal { ink_ratio, red_ratio });
+        }
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(map)
+    }
+}
+
+/// P2-2：将本次分析的视觉信号与文件指纹落库（单事务原子替换）。
+fn persist_visual_cache(
+    conn: &Connection,
+    pdf_id: i64,
+    fingerprint: (i64, i64),
+    analysis: &DocumentAnalysis,
+) -> Result<(), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启视觉缓存事务失败: {}", e))?;
+    tx.execute(
+        "DELETE FROM pdf_visual_cache WHERE pdf_id = ?1",
+        params![pdf_id],
+    )
+    .map_err(|e| format!("清理旧视觉缓存失败: {}", e))?;
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO pdf_visual_cache (pdf_id, page_number, ink_ratio, red_ratio)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(|e| format!("准备视觉缓存写入失败: {}", e))?;
+        for page in &analysis.pages {
+            if page.metrics.usable {
+                continue;
+            }
+            stmt.execute(params![
+                pdf_id,
+                page.page_number as i32,
+                page.visual.ink_ratio,
+                page.visual.red_ratio
+            ])
+            .map_err(|e| format!("写入视觉缓存失败: page={}, {}", page.page_number, e))?;
+        }
+    }
+    tx.execute(
+        "UPDATE pdfs SET visual_cache_mtime_ns = ?1, visual_cache_size = ?2 WHERE id = ?3",
+        params![fingerprint.0, fingerprint.1, pdf_id],
+    )
+    .map_err(|e| format!("更新视觉缓存指纹失败: {}", e))?;
+    tx.commit()
+        .map_err(|e| format!("提交视觉缓存事务失败: {}", e))?;
+    Ok(())
+}
+
 fn upsert_native_page(
     conn: &Connection,
     pdf_id: i64,
@@ -1361,13 +1695,27 @@ fn run_index_job_inner(
         load_existing_pages(&conn, pdf_id)?
     };
 
+    // 2.5) P2-2：文件指纹一致时加载持久化视觉信号缓存，避免扫描件重复 320px 渲染。
+    let visual_fingerprint = pdf_visual_fingerprint(Path::new(&storage_path));
+    let cached_visuals = {
+        let conn = db.lock().map_err(|e| format!("数据库锁定失败: {}", e))?;
+        load_visual_cache_if_valid(&conn, pdf_id, visual_fingerprint)
+    };
+
     // 3) 文档级分析（唯一 pdfium 线程）：原生文本体检 + 书签 + 低分辨率视觉信号。
     let analysis = {
         let svc = pdf_service
             .lock()
             .map_err(|e| format!("PDF服务锁定失败: {}", e))?;
-        svc.analyze_document(Path::new(&storage_path), true)
-            .map_err(|e| format!("文档分析失败: {}", e))?
+        let path = Path::new(&storage_path);
+        match &cached_visuals {
+            Some(cache) => svc
+                .analyze_document_with_visual_cache(path, cache)
+                .map_err(|e| format!("文档分析失败: {}", e))?,
+            None => svc
+                .analyze_document(path, true)
+                .map_err(|e| format!("文档分析失败: {}", e))?,
+        }
     };
 
     let page_count = if analysis.page_count > 0 {
@@ -1377,6 +1725,24 @@ fn run_index_job_inner(
     };
     if page_count <= 0 {
         return Err("PDF 无页面或无法读取页数".to_string());
+    }
+
+    // P2-2：分析成功后回填持久化视觉缓存（失败仅告警，不影响索引继续）。
+    if let Some(fp) = visual_fingerprint {
+        match db.lock() {
+            Ok(conn) => {
+                if let Err(e) = persist_visual_cache(&conn, pdf_id, fp, &analysis) {
+                    warn!(
+                        "写入视觉信号缓存失败（不影响索引继续）: pdf_id={}, {}",
+                        pdf_id, e
+                    );
+                }
+            }
+            Err(e) => warn!(
+                "写入视觉信号缓存跳过（数据库锁定失败）: pdf_id={}, {}",
+                pdf_id, e
+            ),
+        }
     }
 
     let bookmarks: Vec<BookmarkEntry> = analysis
@@ -1663,9 +2029,13 @@ fn run_index_job_inner(
     }
 
     // 8) 写入原生可用文本页（不消耗 OCR）。
+    // 整批放入单事务：逐页 autocommit 会产生“每页一次 WAL 落盘”，页数多时开销明显。
     let mut native_written: usize = 0;
     {
-        let conn = db.lock().map_err(|e| format!("数据库锁定失败: {}", e))?;
+        let mut conn = db.lock().map_err(|e| format!("数据库锁定失败: {}", e))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开启原生页写入事务失败: {}", e))?;
         for (sig, decision) in signals.iter().zip(plan.decisions.iter()) {
             if decision.text_source == TextSource::Native
                 && decision.coverage_state == CoverageState::Native
@@ -1673,7 +2043,7 @@ fn run_index_job_inner(
             {
                 if let Some(text) = sig.text.as_deref() {
                     if !text.trim().is_empty() {
-                        upsert_native_page(&conn, pdf_id, sig.page_number, text)?;
+                        upsert_native_page(&tx, pdf_id, sig.page_number, text)?;
                         native_written += 1;
                     }
                 }
@@ -1681,8 +2051,10 @@ fn run_index_job_inner(
         }
         // 分析任务登记本次计划 OCR 的页。
         for pn in &plan.ocr_pages {
-            update_job_page(&conn, job_id, *pn, "pending", None);
+            update_job_page(&tx, job_id, *pn, "pending", None);
         }
+        tx.commit()
+            .map_err(|e| format!("提交原生页写入事务失败: {}", e))?;
     }
 
     // 9) 执行关键页 OCR。
@@ -1813,8 +2185,12 @@ fn run_index_job_inner(
     }
 
     // 10) 统一写回页级元数据；跳过的页如实标 Skipped/PendingScan，绝不标 done。
+    // 整批单事务写入，避免每页 autocommit。
     {
-        let conn = db.lock().map_err(|e| format!("数据库锁定失败: {}", e))?;
+        let mut conn = db.lock().map_err(|e| format!("数据库锁定失败: {}", e))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开启页元数据写入事务失败: {}", e))?;
         for (sig, decision) in signals.iter().zip(plan.decisions.iter()) {
             let reasons_json =
                 serde_json::to_string(&decision.key_reasons).unwrap_or_else(|_| "[]".to_string());
@@ -1852,7 +2228,7 @@ fn run_index_job_inner(
                 None
             };
 
-            let affected = conn
+            let affected = tx
                 .execute(
                     "UPDATE pdf_pages
                      SET page_role = ?1,
@@ -1882,7 +2258,7 @@ fn run_index_job_inner(
                 .map_err(|e| format!("更新页元数据失败: page={}, {}", sig.page_number, e))?;
 
             if affected == 0 {
-                conn.execute(
+                tx.execute(
                     "INSERT INTO pdf_pages
                          (pdf_id, page_number, ocr_status, text_source, page_role, is_key,
                           key_score, key_reasons, coverage_state, coverage_note, printed_page,
@@ -1905,6 +2281,8 @@ fn run_index_job_inner(
                 .map_err(|e| format!("插入页元数据失败: page={}, {}", sig.page_number, e))?;
             }
         }
+        tx.commit()
+            .map_err(|e| format!("提交页元数据写入事务失败: {}", e))?;
     }
 
     // 11) 章节树 + 父子分块落库。
@@ -1934,22 +2312,30 @@ fn run_index_job_inner(
     let structure = build_structure(page_count, &bookmarks, &resolved_toc, &structure_pages);
     let chunks = build_chunks(&structure, &page_texts, &page_roles);
 
+    // 章节树 + 分块整体原子替换：旧数据清理、节点/分块插入、页章节路径更新要么全部生效要么全部回滚。
     {
-        let conn = db.lock().map_err(|e| format!("数据库锁定失败: {}", e))?;
-        conn.execute("DELETE FROM doc_chunks WHERE pdf_id = ?1", params![pdf_id])
+        let mut conn = db.lock().map_err(|e| format!("数据库锁定失败: {}", e))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开启结构写入事务失败: {}", e))?;
+        tx.execute("DELETE FROM doc_chunks WHERE pdf_id = ?1", params![pdf_id])
             .map_err(|e| format!("清理旧分块失败: {}", e))?;
-        conn.execute("DELETE FROM doc_nodes WHERE pdf_id = ?1", params![pdf_id])
+        tx.execute("DELETE FROM doc_nodes WHERE pdf_id = ?1", params![pdf_id])
             .map_err(|e| format!("清理旧结构失败: {}", e))?;
 
         let mut node_ids: Vec<i64> = Vec::with_capacity(structure.nodes.len());
-        for node in &structure.nodes {
-            let parent_id = node.parent_index.and_then(|i| node_ids.get(i).copied());
-            conn.execute(
-                "INSERT INTO doc_nodes
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO doc_nodes
                      (pdf_id, parent_id, node_type, title, level, page_start, page_end,
                       printed_page_start, anchor_text, order_index)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
+                )
+                .map_err(|e| format!("准备写入章节节点失败: {}", e))?;
+            for node in &structure.nodes {
+                let parent_id = node.parent_index.and_then(|i| node_ids.get(i).copied());
+                stmt.execute(params![
                     pdf_id,
                     parent_id,
                     node.node_type.as_str(),
@@ -1960,24 +2346,28 @@ fn run_index_job_inner(
                     node.printed_page_start.map(|p| p as i32),
                     node.anchor_text.as_deref(),
                     node.order_index
-                ],
-            )
-            .map_err(|e| format!("写入章节节点失败: {}", e))?;
-            node_ids.push(conn.last_insert_rowid());
+                ])
+                .map_err(|e| format!("写入章节节点失败: {}", e))?;
+                node_ids.push(tx.last_insert_rowid());
+            }
         }
 
         let mut chunk_ids: Vec<i64> = Vec::with_capacity(chunks.len());
-        for chunk in &chunks {
-            let node_id = chunk.node_index.and_then(|i| node_ids.get(i).copied());
-            let parent_chunk_id = chunk
-                .parent_chunk_index
-                .and_then(|i| chunk_ids.get(i).copied());
-            conn.execute(
-                "INSERT INTO doc_chunks
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO doc_chunks
                      (pdf_id, node_id, parent_chunk_id, chunk_type, page_start, page_end,
                       text, token_count, role, section_path, content_hash)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
+                )
+                .map_err(|e| format!("准备写入分块失败: {}", e))?;
+            for chunk in &chunks {
+                let node_id = chunk.node_index.and_then(|i| node_ids.get(i).copied());
+                let parent_chunk_id = chunk
+                    .parent_chunk_index
+                    .and_then(|i| chunk_ids.get(i).copied());
+                stmt.execute(params![
                     pdf_id,
                     node_id,
                     parent_chunk_id,
@@ -1989,20 +2379,26 @@ fn run_index_job_inner(
                     chunk.role.as_deref(),
                     chunk.section_path.as_deref(),
                     chunk.content_hash.as_str()
-                ],
-            )
-            .map_err(|e| format!("写入分块失败: {}", e))?;
-            chunk_ids.push(conn.last_insert_rowid());
+                ])
+                .map_err(|e| format!("写入分块失败: {}", e))?;
+                chunk_ids.push(tx.last_insert_rowid());
+            }
         }
 
-        for (page, path) in &structure.page_section_paths {
-            conn.execute(
-                "UPDATE pdf_pages SET section_path = ?1
-                 WHERE pdf_id = ?2 AND page_number = ?3",
-                params![path.as_str(), pdf_id, *page],
-            )
-            .map_err(|e| format!("更新页章节路径失败: {}", e))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "UPDATE pdf_pages SET section_path = ?1
+                     WHERE pdf_id = ?2 AND page_number = ?3",
+                )
+                .map_err(|e| format!("准备更新页章节路径失败: {}", e))?;
+            for (page, path) in &structure.page_section_paths {
+                stmt.execute(params![path.as_str(), pdf_id, *page])
+                    .map_err(|e| format!("更新页章节路径失败: {}", e))?;
+            }
         }
+        tx.commit()
+            .map_err(|e| format!("提交结构写入事务失败: {}", e))?;
     }
 
     // 12) 幂等回写搜索索引（覆盖本次全部可搜索页）。
@@ -2023,7 +2419,10 @@ fn run_index_job_inner(
     let total_errors = probe_errors + ocr_errors;
     let (indexed_count, key_count, pending_count, final_phase, final_state, pdf_status, error_message) = {
         let conn = db.lock().map_err(|e| format!("数据库锁定失败: {}", e))?;
-        let indexed_count: i32 = conn
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("开启最终状态事务失败: {}", e))?;
+        let indexed_count: i32 = tx
             .query_row(
                 "SELECT COUNT(*) FROM pdf_pages
                  WHERE pdf_id = ?1 AND ocr_text IS NOT NULL AND TRIM(ocr_text) <> ''
@@ -2032,14 +2431,14 @@ fn run_index_job_inner(
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let key_count: i32 = conn
+        let key_count: i32 = tx
             .query_row(
                 "SELECT COUNT(*) FROM pdf_pages WHERE pdf_id = ?1 AND is_key = 1",
                 params![pdf_id],
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let pending_count: i32 = conn
+        let pending_count: i32 = tx
             .query_row(
                 "SELECT COUNT(*) FROM pdf_pages
                  WHERE pdf_id = ?1 AND coverage_state = 'pending_scan'",
@@ -2093,7 +2492,7 @@ fn run_index_job_inner(
         let detected_pdf_type =
             classify_pdf_type(native_usable_count, page_count.max(0) as usize).to_string();
 
-        conn.execute(
+        tx.execute(
             "UPDATE pdfs
              SET status = ?1, index_state = ?2, index_mode = ?3,
                  indexed_pages = ?4, key_pages = ?5, analysis_version = ?6,
@@ -2120,13 +2519,15 @@ fn run_index_job_inner(
         } else {
             "done"
         };
-        let _ = conn.execute(
+        let _ = tx.execute(
             "UPDATE analysis_jobs
              SET status = ?1, done_pages = ?2, error_message = ?3,
                  updated_at = datetime('now')
              WHERE id = ?4",
             params![job_status, indexed_count, error_message.as_deref(), job_id],
         );
+        tx.commit()
+            .map_err(|e| format!("提交最终状态事务失败: {}", e))?;
 
         (
             indexed_count,
@@ -2547,6 +2948,70 @@ mod tests {
         assert_eq!(still_running, 0);
     }
 
+    /// P2-2：视觉信号缓存同指纹命中、仅缓存无可用原生文本页、指纹变化即失效。
+    #[test]
+    fn visual_cache_roundtrips_and_invalidates_on_fingerprint_change() {
+        use crate::services::native_text::NativeTextMetrics;
+        use crate::services::pdf_service::NativePageAnalysis;
+
+        fn metrics(usable: bool) -> NativeTextMetrics {
+            NativeTextMetrics {
+                char_count: if usable { 2 } else { 0 },
+                non_whitespace_chars: if usable { 2 } else { 0 },
+                meaningful_chars: if usable { 2 } else { 0 },
+                replacement_chars: 0,
+                replacement_ratio: 0.0,
+                printable_ratio: 1.0,
+                long_token_ratio: 0.0,
+                cjk_chars: if usable { 2 } else { 0 },
+                alnum_chars: 0,
+                usable,
+                reasons: Vec::new(),
+            }
+        }
+
+        let conn = mem_conn();
+        insert_pdf(&conn, 1, "扫描件.pdf", 2);
+        let analysis = DocumentAnalysis {
+            page_count: 2,
+            pages: vec![
+                NativePageAnalysis {
+                    page_number: 1,
+                    text: String::new(),
+                    metrics: metrics(false),
+                    width: 100.0,
+                    height: 100.0,
+                    visual: VisualSignal {
+                        ink_ratio: 0.1,
+                        red_ratio: 0.02,
+                    },
+                    label: None,
+                },
+                NativePageAnalysis {
+                    page_number: 2,
+                    text: "正文".to_string(),
+                    metrics: metrics(true),
+                    width: 100.0,
+                    height: 100.0,
+                    visual: VisualSignal::default(),
+                    label: None,
+                },
+            ],
+            bookmarks: Vec::new(),
+        };
+
+        persist_visual_cache(&conn, 1, (111, 222), &analysis).unwrap();
+        let loaded = load_visual_cache_if_valid(&conn, 1, Some((111, 222))).unwrap();
+        assert_eq!(loaded.len(), 1, "原生可用页不应写入视觉缓存");
+        let sig = loaded.get(&1).expect("扫描页视觉缓存应命中");
+        assert!((sig.ink_ratio - 0.1).abs() < 1e-6);
+        assert!((sig.red_ratio - 0.02).abs() < 1e-6);
+
+        // 文件指纹变化/缺失时缓存失效，回退重新计算。
+        assert!(load_visual_cache_if_valid(&conn, 1, Some((111, 223))).is_none());
+        assert!(load_visual_cache_if_valid(&conn, 1, None).is_none());
+    }
+
     #[test]
     fn upsert_native_page_replaces_legacy_ocr_and_clears_stale_regions() {
         let conn = mem_conn();
@@ -2580,5 +3045,39 @@ mod tests {
         assert_eq!(coverage, "native");
         assert!(regions.is_none(), "切换为原生文本后必须清除旧 OCR 高亮坐标");
         assert_eq!(low_conf, 0);
+    }
+
+    #[test]
+    fn scheduler_queue_is_fifo_deduped_and_cancellable() {
+        let mut q = SchedulerQueue::default();
+        assert!(q.enqueue(IndexTask {
+            pdf_id: 1,
+            requested_mode: None,
+        }));
+        assert!(q.enqueue(IndexTask {
+            pdf_id: 2,
+            requested_mode: Some(IndexMode::Full),
+        }));
+        assert!(
+            !q.enqueue(IndexTask {
+                pdf_id: 2,
+                requested_mode: None,
+            }),
+            "同一 PDF 不允许重复排队"
+        );
+        // 取消队列中的 2 号任务：立即移除且只成功一次
+        assert!(q.cancel_queued(2));
+        assert!(!q.cancel_queued(2));
+
+        let first = q.pop().expect("应弹出队首任务");
+        assert_eq!(first.pdf_id, 1);
+        assert_eq!(q.running, 1);
+        assert!(q.pop().is_none(), "被取消的任务不应再被取出");
+        // 正在运行的 1 号任务不在队列中，cancel_queued 不命中（由 IndexRuntime 协作取消）
+        assert!(!q.cancel_queued(1));
+        q.finish_task();
+        assert_eq!(q.running, 0);
+        q.finish_task();
+        assert_eq!(q.running, 0, "运行计数不得下溢");
     }
 }

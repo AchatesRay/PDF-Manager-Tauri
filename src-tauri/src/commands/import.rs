@@ -1,4 +1,4 @@
-use crate::commands::pdf::add_pdf_impl;
+use crate::commands::pdf::add_pdfs_batch_impl;
 use crate::db::{get_configured_data_dir, Db};
 use crate::services::pdf_service::PdfService;
 use rusqlite::{params, OptionalExtension};
@@ -280,66 +280,107 @@ fn import_folder_blocking(
         src, root_name, root_id, total
     );
 
-    for (idx, file) in pdf_files.iter().enumerate() {
-        let rel = file.strip_prefix(&src).unwrap_or(file).to_path_buf();
-        let rel_dir = rel.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let relative_dir = rel_dir.to_string_lossy().replace('\\', "/");
-        let filename = file
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
+    // P1-4：按小批次合并为一个 SQLite 事务写入，降低逐文件 autocommit 开销；
+    // 每批保留逐文件失败隔离与进度事件顺序，批次大小限制意外中断时残留的已复制文件数。
+    const IMPORT_BATCH_SIZE: usize = 20;
+    struct PendingImportRow {
+        file_path: String,
+        rel_display: String,
+        relative_dir: String,
+        filename: String,
+        folder_id: i64,
+        progress_index: usize,
+    }
 
-        let folder_id = match ensure_relative_dir(
-            db.inner(),
-            &rel_dir,
-            root_id,
-            &base_storage,
-            &mut dir_cache,
-            &mut created_folders,
-        ) {
-            Ok(id) => id,
-            Err(e) => {
-                warn!("创建子文件夹失败 {:?}: {}", rel_dir, e);
-                failed.push(FolderImportFailure {
-                    path: rel.display().to_string(),
-                    reason: e,
-                });
-                continue;
-            }
-        };
+    let mut processed_index = 0usize;
+    for chunk in pdf_files.chunks(IMPORT_BATCH_SIZE) {
+        let mut rows: Vec<PendingImportRow> = Vec::with_capacity(chunk.len());
+        for file in chunk {
+            let current_index = processed_index;
+            processed_index += 1;
 
-        let _ = app_handle.emit(
-            "folder-import-progress",
-            FolderImportProgress {
-                current: idx + 1,
-                total,
-                filename: filename.clone(),
-                relative_dir: relative_dir.clone(),
-            },
-        );
+            let rel = file.strip_prefix(&src).unwrap_or(file).to_path_buf();
+            let rel_dir = rel.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            let relative_dir = rel_dir.to_string_lossy().replace('\\', "/");
+            let filename = file
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
 
-        match add_pdf_impl(
-            file.to_string_lossy().to_string(),
-            Some(folder_id),
-            db.inner(),
-            pdf_service.inner(),
-            app_handle,
-        ) {
-            Ok(_) => imported += 1,
-            Err(e) => {
-                if e.contains("已添加过") || e.contains("文件名已存在") {
-                    let rel_path = if relative_dir.is_empty() {
-                        filename.clone()
-                    } else {
-                        format!("{}/{}", relative_dir, filename)
-                    };
-                    skipped.push(rel_path);
-                } else {
-                    warn!("导入 PDF 失败 {:?}: {}", file, e);
+            let folder_id = match ensure_relative_dir(
+                db.inner(),
+                &rel_dir,
+                root_id,
+                &base_storage,
+                &mut dir_cache,
+                &mut created_folders,
+            ) {
+                Ok(id) => id,
+                Err(e) => {
+                    warn!("创建子文件夹失败 {:?}: {}", rel_dir, e);
                     failed.push(FolderImportFailure {
                         path: rel.display().to_string(),
                         reason: e,
                     });
+                    continue;
+                }
+            };
+
+            rows.push(PendingImportRow {
+                file_path: file.to_string_lossy().to_string(),
+                rel_display: rel.display().to_string(),
+                relative_dir,
+                filename,
+                folder_id,
+                progress_index: current_index,
+            });
+        }
+
+        if rows.is_empty() {
+            continue;
+        }
+
+        let payloads: Vec<(String, Option<i64>)> = rows
+            .iter()
+            .map(|row| (row.file_path.clone(), Some(row.folder_id)))
+            .collect();
+        let results = add_pdfs_batch_impl(
+            &payloads,
+            db.inner(),
+            pdf_service.inner(),
+            app_handle,
+            |idx| {
+                let row = &rows[idx];
+                let _ = app_handle.emit(
+                    "folder-import-progress",
+                    FolderImportProgress {
+                        current: row.progress_index + 1,
+                        total,
+                        filename: row.filename.clone(),
+                        relative_dir: row.relative_dir.clone(),
+                    },
+                );
+            },
+        );
+
+        for (row, outcome) in rows.iter().zip(results.into_iter()) {
+            match outcome.1 {
+                Ok(_) => imported += 1,
+                Err(e) => {
+                    if e.contains("已添加过") || e.contains("文件名已存在") {
+                        let rel_path = if row.relative_dir.is_empty() {
+                            row.filename.clone()
+                        } else {
+                            format!("{}/{}", row.relative_dir, row.filename)
+                        };
+                        skipped.push(rel_path);
+                    } else {
+                        warn!("导入 PDF 失败 {:?}: {}", row.file_path, e);
+                        failed.push(FolderImportFailure {
+                            path: row.rel_display.clone(),
+                            reason: e,
+                        });
+                    }
                 }
             }
         }

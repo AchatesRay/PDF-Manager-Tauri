@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { selectedFolderId, pdfList, folders } from '../stores';
+  import { selectedFolderId } from '../stores';
   import type { Folder } from '../api';
+  import type { FolderStats } from '../folderIndex';
 
   interface TreeNode extends Folder {
     children: TreeNode[];
@@ -10,8 +11,7 @@
   export let level = 0;
   export let onDelete: (id: number) => void;
   export let onAddSubfolder: (parentId: number) => void;
-  export let getPdfCount: (folderId: number | null) => number;
-  export let getFolderOcrStats: (folderId: number | null) => { ocrCount: number; totalCount: number };
+  export let folderStats: Map<number, FolderStats>;
   export let newFolderParentId: number | null = null;
   export let newFolderName: string = '';
   export let selectedStoragePath: string | null = null;
@@ -25,8 +25,8 @@
   $: hasChildren = node.children && node.children.length > 0;
   $: showNewFolderHere = newFolderParentId === node.id;
   $: isExpanded = expandedFolders.has(node.id);
-  // 显式依赖 $pdfList 和 $folders 确保响应式更新
-  $: stats = ($pdfList, $folders, getFolderOcrStats(node.id));
+  // 统计由父组件预计算后传入，节点不再各自递归扫描全部目录/PDF。
+  $: stats = folderStats.get(node.id) ?? { ocrCount: 0, totalCount: 0 };
 
   function handleToggleExpand(e: MouseEvent) {
     e.stopPropagation();
@@ -35,6 +35,14 @@
 
   function selectFolder() {
     selectedFolderId.set(node.id);
+  }
+
+  function handleSelectKeydown(e: KeyboardEvent) {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      selectFolder();
+    }
   }
 
   function handleAddSubfolder(e: MouseEvent) {
@@ -54,8 +62,12 @@
 <li
   class="folder-node"
   class:active={$selectedFolderId === node.id}
+  role="treeitem"
+  aria-selected={$selectedFolderId === node.id}
+  tabindex="0"
   style="padding-left: {12 + level * 16}px"
   on:click={selectFolder}
+  on:keydown={handleSelectKeydown}
 >
   <div class="expand-area">
     {#if hasChildren}
@@ -103,8 +115,7 @@
       level={level + 1}
       {onDelete}
       {onAddSubfolder}
-      {getPdfCount}
-      {getFolderOcrStats}
+      {folderStats}
       {newFolderParentId}
       {newFolderName}
       {selectedStoragePath}

@@ -403,6 +403,17 @@ export async function getSettings(): Promise<AppSettings> {
   return invoke('get_settings');
 }
 
+export interface DataDirMigrateProgress {
+  phase: string;
+  current_file: string | null;
+  copied_files: number;
+  total_files: number;
+  copied_bytes: number;
+  total_bytes: number;
+  status: 'running' | 'done' | 'error' | string;
+  message: string | null;
+}
+
 export async function setDataDir(path: string): Promise<void> {
   return invoke('set_data_dir', { path });
 }
@@ -428,6 +439,18 @@ export async function openPdfExternally(pdfPath: string): Promise<void> {
 }
 
 // PDF Preview API
-export async function renderPdfPage(pdfId: number, pageNum: number): Promise<string> {
-  return invoke('render_pdf_page', { pdfId, pageNum });
+export type PdfRenderFormat = 'png' | 'jpeg';
+
+/**
+ * 渲染指定页为 data URL。
+ * maxDimension 按页面最长边限制（后端默认 2000，范围 512~3072），
+ * format 默认 png 以保持文字清晰。
+ */
+export async function renderPdfPage(
+  pdfId: number,
+  pageNum: number,
+  maxDimension?: number,
+  format: PdfRenderFormat = 'png'
+): Promise<string> {
+  return invoke('render_pdf_page', { pdfId, pageNum, maxDimension, format });
 }

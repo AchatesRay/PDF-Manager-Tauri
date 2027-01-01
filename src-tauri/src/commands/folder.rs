@@ -4,49 +4,72 @@ use chrono::Utc;
 use rusqlite::params;
 use tauri::State;
 use tracing::{debug, error, info, warn};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
-/// 获取文件夹的完整存储路径
-fn get_folder_storage_path(
+/// 文件夹名必须是单个普通路径段，禁止路径分隔符、`.`、`..`、盘符等。
+fn is_safe_folder_name(name: &str) -> bool {
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// 计算文件夹自身的完整物理路径及其存储根目录。
+///
+/// 口径与 `commands/pdf.rs::get_folder_storage_path` /
+/// `commands/import.rs::folder_fs_path` 保持一致：
+/// 向上遍历取最近一个非空 `storage_path` 作为根目录，
+/// 再依次拼接从根到该文件夹的各级名称（包含文件夹自身名称）。
+///
+/// 返回 `None`：缺少存储根目录，或路径中出现不安全的文件夹名（如 `..` / 含分隔符）。
+fn resolve_folder_physical_path(
     conn: &rusqlite::Connection,
-    folder_id: Option<i64>,
-    base_storage_path: Option<&str>,
-) -> Option<PathBuf> {
+    folder_id: i64,
+) -> Option<(PathBuf, PathBuf)> {
     let mut path_parts: Vec<String> = Vec::new();
-    let mut current_id = folder_id;
+    let mut current_id = Some(folder_id);
+    let mut root_storage_path: Option<String> = None;
 
-    // 向上遍历获取所有父文件夹名称
+    // 向上遍历收集各级文件夹名称，并记录最近一个非空 storage_path
     while let Some(id) = current_id {
-        let result: Result<(Option<i64>, String), _> = conn
-            .query_row(
-                "SELECT parent_id, name FROM folders WHERE id = ?1",
-                params![id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            );
+        let result: Result<(Option<i64>, String, Option<String>), _> = conn.query_row(
+            "SELECT parent_id, name, storage_path FROM folders WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        );
 
-        if let Ok((parent_id, name)) = result {
-            path_parts.push(name);
-            current_id = parent_id;
-        } else {
-            break;
+        match result {
+            Ok((parent_id, name, storage_path)) => {
+                if root_storage_path.is_none() {
+                    if let Some(sp) = storage_path.filter(|s| !s.trim().is_empty()) {
+                        root_storage_path = Some(sp);
+                    }
+                }
+                path_parts.push(name);
+                current_id = parent_id;
+            }
+            Err(_) => break,
         }
     }
 
-    // 反转得到从根到当前的路径
+    let base = PathBuf::from(root_storage_path?);
     path_parts.reverse();
 
-    // 组合完整路径
-    if let Some(base) = base_storage_path {
-        let mut full_path = PathBuf::from(base);
-        for part in path_parts {
-            full_path.push(&part);
+    let mut full_path = base.clone();
+    for part in &path_parts {
+        if !is_safe_folder_name(part) {
+            warn!(
+                "文件夹路径包含非法名称，拒绝定位物理目录: folder_id={}, part={:?}",
+                folder_id, part
+            );
+            return None;
         }
-        debug!("Calculated folder storage path: {:?}", full_path);
-        Some(full_path)
-    } else {
-        debug!("No base storage path provided, returning None");
-        None
+        full_path.push(part);
     }
+
+    debug!(
+        "文件夹物理路径: folder_id={}, path={:?}, base={:?}",
+        folder_id, full_path, base
+    );
+    Some((full_path, base))
 }
 
 /// 获取所有文件夹
@@ -107,6 +130,10 @@ pub fn create_folder(
         warn!("文件夹名称为空");
         return Err("文件夹名称不能为空".to_string());
     }
+    if !is_safe_folder_name(&name) {
+        warn!("文件夹名称不合法: {:?}", name);
+        return Err("文件夹名称包含非法字符".to_string());
+    }
 
     let conn = db.lock().map_err(|e| {
         error!("获取数据库锁失败: {}", e);
@@ -145,8 +172,13 @@ pub fn create_folder(
 
     debug!("父文件夹存储路径: {:?}", parent_storage_path);
 
-    // 计算新文件夹的物理路径
-    let physical_path = get_folder_storage_path(&conn, parent_id, parent_storage_path.as_deref());
+    // 计算新文件夹的物理路径：父级物理路径（根级为存储根目录）+ 自身名称
+    let parent_physical_path: Option<PathBuf> = if let Some(pid) = parent_id {
+        resolve_folder_physical_path(&conn, pid).map(|(path, _base)| path)
+    } else {
+        parent_storage_path.as_deref().map(PathBuf::from)
+    };
+    let physical_path = parent_physical_path.map(|path| path.join(&name));
 
     // 在物理存储中创建目录
     if let Some(ref path) = physical_path {
@@ -205,6 +237,10 @@ pub fn rename_folder(
         warn!("文件夹名称为空");
         return Err("文件夹名称不能为空".to_string());
     }
+    if !is_safe_folder_name(&name) {
+        warn!("文件夹名称不合法: {:?}", name);
+        return Err("文件夹名称包含非法字符".to_string());
+    }
 
     let conn = db.lock().map_err(|e| {
         error!("获取数据库锁失败: {}", e);
@@ -239,19 +275,19 @@ pub fn rename_folder(
         return Err("同名文件夹已存在".to_string());
     }
 
-    // 获取文件夹的物理路径
-    let parent_storage_path: Option<String> = conn.query_row(
-        "SELECT f.storage_path FROM folders f WHERE f.id = ?1",
-        params![id],
-        |row| row.get(0),
-    ).ok().flatten();
-
-    // 如果有物理路径，重命名物理目录
-    if let Some(ref base_path) = parent_storage_path {
-        let old_path = PathBuf::from(base_path).join(&old_name);
-        let new_path = PathBuf::from(base_path).join(&name);
+    // 按完整路径定位文件夹自己的物理目录，再重命名为同级新名称
+    if let Some((old_path, base_path)) = resolve_folder_physical_path(&conn, id) {
+        if old_path == base_path || !old_path.starts_with(&base_path) {
+            error!("拒绝重命名：物理路径不在存储根目录内: {:?} (根: {:?})", old_path, base_path);
+            return Err("无法重命名目录：物理路径校验失败".to_string());
+        }
+        let new_path = old_path.with_file_name(&name);
 
         if old_path.exists() {
+            if new_path.exists() {
+                warn!("目标物理目录已存在: {:?}", new_path);
+                return Err("同名文件夹已存在".to_string());
+            }
             debug!("尝试重命名物理目录: {:?} -> {:?}", old_path, new_path);
             match std::fs::rename(&old_path, &new_path) {
                 Ok(_) => info!("成功重命名物理目录: {:?} -> {:?}", old_path, new_path),
@@ -265,11 +301,19 @@ pub fn rename_folder(
         }
     }
 
-    conn.execute(
-        "UPDATE folders SET name = ?1, storage_path = ?2, updated_at = ?3 WHERE id = ?4",
-        params![name, storage_path, now, id],
-    )
-    .map_err(|e| {
+    // 未显式传入新存储路径时保留原 storage_path，避免被清空
+    let update_result = if let Some(sp) = storage_path.as_deref() {
+        conn.execute(
+            "UPDATE folders SET name = ?1, storage_path = ?2, updated_at = ?3 WHERE id = ?4",
+            params![name, sp, now, id],
+        )
+    } else {
+        conn.execute(
+            "UPDATE folders SET name = ?1, updated_at = ?2 WHERE id = ?3",
+            params![name, now, id],
+        )
+    };
+    update_result.map_err(|e| {
         error!("更新文件夹记录失败: {}", e);
         format!("数据库更新失败: {}", e)
     })?;
@@ -317,42 +361,61 @@ pub fn delete_folder(db: State<'_, Db>, id: i64) -> Result<(), String> {
         return Err(format!("无法删除包含 {} 个PDF文件的目录", pdf_count));
     }
 
-    // 获取文件夹信息用于删除物理目录
-    let folder_info: Result<(String, Option<i64>), _> = conn
-        .query_row(
-            "SELECT name, parent_id FROM folders WHERE id = ?1",
-            params![id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        );
+    // 按文件夹自身的完整物理路径清理目录（根级文件夹同样处理）。
+    // 逻辑上该文件夹已为空（无子文件夹、无 PDF）：目录内若还有历史遗留的空子目录/
+    // 未登记文件，一并清理，避免残留导致删除失败（os error 145）。
+    if let Some((physical_path, base_path)) = resolve_folder_physical_path(&conn, id) {
+        if physical_path == base_path || !physical_path.starts_with(&base_path) {
+            error!("拒绝删除：物理路径不在存储根目录内: {:?} (根: {:?})", physical_path, base_path);
+            return Err("无法删除目录：物理路径校验失败".to_string());
+        }
 
-    if let Ok((folder_name, parent_id)) = folder_info {
-        // 获取父文件夹的 storage_path
-        let parent_storage_path: Option<String> = if let Some(pid) = parent_id {
-            conn.query_row(
-                "SELECT storage_path FROM folders WHERE id = ?1",
-                params![pid],
-                |row| row.get(0),
-            ).ok().flatten()
-        } else {
-            None
+        // 防御性校验：目标目录不得与其他文件夹的目录重合，也不得是其祖先目录
+        let other_folder_ids: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT id FROM folders WHERE id != ?1")
+                .map_err(|e| {
+                    error!("准备查询文件夹列表失败: {}", e);
+                    format!("数据库查询失败: {}", e)
+                })?;
+            let rows = stmt
+                .query_map(params![id], |row| row.get::<_, i64>(0))
+                .map_err(|e| {
+                    error!("查询文件夹列表失败: {}", e);
+                    format!("数据库查询失败: {}", e)
+                })?;
+            rows.filter_map(|r| r.ok()).collect()
         };
+        for other_id in other_folder_ids {
+            if let Some((other_path, _)) = resolve_folder_physical_path(&conn, other_id) {
+                if other_path == physical_path || other_path.starts_with(&physical_path) {
+                    error!(
+                        "拒绝删除：目标目录仍被其他文件夹使用: target={:?}, other_id={}, other_path={:?}",
+                        physical_path, other_id, other_path
+                    );
+                    return Err("无法删除目录：目标目录仍被其他文件夹使用".to_string());
+                }
+            }
+        }
 
-        // 删除物理目录
-        if let Some(ref base_path) = parent_storage_path {
-            let physical_path = PathBuf::from(base_path).join(&folder_name);
-            if physical_path.exists() {
+        if physical_path.exists() {
+            if !physical_path.is_dir() {
+                warn!("目标物理路径不是目录，跳过清理: {:?}", physical_path);
+            } else {
                 debug!("尝试删除物理目录: {:?}", physical_path);
-                match std::fs::remove_dir(&physical_path) {
+                match std::fs::remove_dir_all(&physical_path) {
                     Ok(_) => info!("成功删除物理目录: {:?}", physical_path),
                     Err(e) => {
-                        error!("删除物理目录失败: {}", e);
+                        error!("删除物理目录失败: {:?}, 错误: {}", physical_path, e);
                         return Err(format!("无法删除目录: {}", e));
                     }
                 }
-            } else {
-                debug!("物理目录不存在，跳过删除: {:?}", physical_path);
             }
+        } else {
+            debug!("物理目录不存在，跳过删除: {:?}", physical_path);
         }
+    } else {
+        debug!("无法解析文件夹物理路径，跳过物理目录清理: id={}", id);
     }
 
     conn.execute("DELETE FROM folders WHERE id = ?1", params![id])

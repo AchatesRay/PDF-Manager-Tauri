@@ -52,6 +52,21 @@
     document.body.style.cursor = '';
     document.body.style.userSelect = '';
   }
+
+  // 键盘调整面板宽度（分隔条为原生 button，可用方向键操作）
+  function nudgeLeft(e: KeyboardEvent) {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const delta = e.key === 'ArrowLeft' ? -16 : 16;
+    leftWidth = Math.max(leftMinWidth, Math.min(leftMaxWidth, leftWidth + delta));
+  }
+
+  function nudgeRight(e: KeyboardEvent) {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const delta = e.key === 'ArrowLeft' ? -16 : 16;
+    rightWidth = Math.max(rightMinWidth, Math.min(rightMaxWidth, rightWidth + delta));
+  }
 </script>
 
 <svelte:window on:mousemove={handleMouseMove} on:mouseup={handleMouseUp} />
@@ -63,7 +78,13 @@
   </div>
 
   <!-- 左侧分隔条 -->
-  <div class="resizer left-resizer" on:mousedown={startDragLeft}></div>
+  <button
+    type="button"
+    class="resizer left-resizer"
+    aria-label="调整左侧面板宽度（方向键）"
+    on:mousedown={startDragLeft}
+    on:keydown={nudgeLeft}
+  ></button>
 
   <!-- 中间面板 -->
   <div class="panel-center">
@@ -73,7 +94,13 @@
   </div>
 
   <!-- 右侧分隔条 -->
-  <div class="resizer right-resizer" on:mousedown={startDragRight}></div>
+  <button
+    type="button"
+    class="resizer right-resizer"
+    aria-label="调整右侧面板宽度（方向键）"
+    on:mousedown={startDragRight}
+    on:keydown={nudgeRight}
+  ></button>
 
   <!-- 右侧面板 -->
   <div class="panel-right" style="width: {rightWidth}px">
@@ -157,6 +184,9 @@
     width: 5px;
     cursor: col-resize;
     background: transparent;
+    border: none;
+    padding: 0;
+    appearance: none;
     z-index: 10;
     transition: background 0.15s ease;
     flex-shrink: 0;

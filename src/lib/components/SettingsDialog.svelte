@@ -43,8 +43,8 @@
 <svelte:window on:keydown={handleKeydown} />
 
 {#if $showSettings}
-  <div class="settings-overlay" on:click={close}>
-    <div class="settings-dialog" role="dialog" aria-label="设置" on:click|stopPropagation>
+  <div class="settings-overlay" role="presentation" on:click|self={close}>
+    <div class="settings-dialog" role="dialog" aria-modal="true" aria-label="设置">
       <div class="dialog-header">
         <h4>设置</h4>
         <button class="close-x" on:click={close} title="关闭 (Esc)">✕</button>

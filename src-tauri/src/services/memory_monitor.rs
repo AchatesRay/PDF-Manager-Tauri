@@ -1,9 +1,21 @@
 use crate::services::model_manager::ModelType;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use sysinfo::System;
 use tracing::{debug, info};
 
 /// 内存安全阈值：保留 1GB 给系统
 const MEMORY_SAFETY_THRESHOLD: u64 = 1024 * 1024 * 1024; // 1GB
+
+/// 内存采样短缓存 TTL：OCR 每页会多次询问内存水位，
+/// 每次都枚举全系统进程（System::new_all）会带来明显开销。
+const MEMORY_CACHE_TTL: Duration = Duration::from_millis(500);
+
+static MEMORY_CACHE: OnceLock<Mutex<Option<(Instant, MemoryInfo)>>> = OnceLock::new();
+
+fn memory_cache() -> &'static Mutex<Option<(Instant, MemoryInfo)>> {
+    MEMORY_CACHE.get_or_init(|| Mutex::new(None))
+}
 
 /// OCR 模型预估内存占用（字节）
 /// 实际加载文件：pp-ocrv5_mobile_det/rec.onnx + ppocrv5_dict.txt
@@ -29,9 +41,21 @@ pub struct MemoryInfo {
     pub used_percent: f32,
 }
 
-/// 获取系统内存信息
+/// 获取系统内存信息（500ms 短缓存）
+///
+/// 仅刷新内存指标，不做进程枚举；调用方可能在 OCR 每页反复询问，
+/// 500ms 的陈旧度对“低内存”判定完全可接受。
 pub fn get_system_memory_info() -> MemoryInfo {
-    let mut sys = System::new_all();
+    let cache = memory_cache();
+    if let Ok(guard) = cache.lock() {
+        if let Some((sampled_at, cached)) = guard.as_ref() {
+            if sampled_at.elapsed() < MEMORY_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let mut sys = System::new();
     sys.refresh_memory();
 
     let total = sys.total_memory();
@@ -50,11 +74,15 @@ pub fn get_system_memory_info() -> MemoryInfo {
         used_percent
     );
 
-    MemoryInfo {
+    let info = MemoryInfo {
         total,
         available,
         used_percent,
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), info.clone()));
     }
+    info
 }
 
 /// 估算单页处理所需内存（字节）

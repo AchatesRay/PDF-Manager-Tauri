@@ -1,6 +1,6 @@
 <script lang="ts">
   import { renderPdfPage, getPageOcrInfo, type PageOcrInfo } from '../api';
-  import { selectedPdfId, jumpToPage, pageHighlight } from '../stores';
+  import { selectedPdfId, jumpToPage, pageHighlight, indexRevision } from '../stores';
   import { onMount, tick } from 'svelte';
 
   export let pdfPath: string | null = null;
@@ -20,33 +20,50 @@
   let pendingJumpPage: number | null = null;
   let lastLoadedPdfId: number | null = null;
 
-  // 页面预览缓存：pdfId:page -> base64，避免来回翻页重复渲染
+  // ===== 页面预览缓存（按字节上限 LRU）=====
+  // key = pdfId:page:renderDimension；值为 data URL。
+  // base64 字符串长度近似字节数（4/3 膨胀），上限 64M 字符 ≈ 64MB 内存。
   const pageCache = new Map<string, string>();
-  const PAGE_CACHE_LIMIT = 24;
+  const PAGE_CACHE_CHAR_LIMIT = 64 * 1024 * 1024;
+  let pageCacheChars = 0;
 
-  function pageCacheKey(pdfId: number, page: number): string {
-    return `${pdfId}:${page}`;
+  function pageCacheKey(pdfId: number, page: number, dimension: number): string {
+    return `${pdfId}:${page}:${dimension}`;
   }
 
-  function cachePage(pdfId: number, page: number, data: string) {
-    const key = pageCacheKey(pdfId, page);
+  function cachePage(key: string, data: string) {
     // LRU：命中已存在则先删再插，维持插入顺序为最近使用
-    if (pageCache.has(key)) pageCache.delete(key);
+    const existing = pageCache.get(key);
+    if (existing !== undefined) {
+      pageCacheChars -= existing.length;
+      pageCache.delete(key);
+    }
     pageCache.set(key, data);
-    while (pageCache.size > PAGE_CACHE_LIMIT) {
+    pageCacheChars += data.length;
+    while (pageCacheChars > PAGE_CACHE_CHAR_LIMIT && pageCache.size > 1) {
       const oldest = pageCache.keys().next().value;
       if (oldest === undefined) break;
+      const oldValue = pageCache.get(oldest);
       pageCache.delete(oldest);
+      if (oldValue !== undefined) pageCacheChars -= oldValue.length;
     }
   }
 
-  function clearPageCacheForPdf(pdfId: number | null) {
-    if (pdfId === null) return;
-    const prefix = `${pdfId}:`;
-    for (const key of [...pageCache.keys()]) {
-      if (key.startsWith(prefix)) pageCache.delete(key);
-    }
+  // 请求尺寸：容器宽 × DPR × 缩放，256 对齐提升缓存命中，限制在 [1024, 2560]。
+  // 后端 max_dimension 约束页面最长边；A4 纵向宽约为最长边的 0.707，故乘 1.4 余量避免发虚。
+  function computeRenderDimension(): number {
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const baseWidth = containerWidth > 0 ? containerWidth : 800;
+    const zoom = fitToWidth ? 1 : Math.max(scale, 0.5);
+    const desired = baseWidth * zoom * dpr * 1.4;
+    const quantized = Math.ceil(desired / 256) * 256;
+    return Math.max(1024, Math.min(2560, quantized));
   }
+
+  // 渲染请求序号：快速翻页/切文档时丢弃过期响应，避免旧图覆盖当前页
+  let renderRequestSeq = 0;
+  let lastRequestedDimension = 0;
+  let resizeReloadTimer: ReturnType<typeof setTimeout> | null = null;
 
   $: if ($jumpToPage !== null && $jumpToPage >= 1) {
     pendingJumpPage = $jumpToPage;
@@ -61,7 +78,7 @@
 
   $: if ($selectedPdfId && $selectedPdfId !== lastLoadedPdfId && pageCount > 0 && pendingJumpPage === null) {
     currentPage = 1;
-    clearPageCacheForPdf(lastLoadedPdfId);
+    // 缓存按字节 LRU 全局管理，切文档不再整份清空，回来后仍可命中
     loadPage(currentPage);
   }
 
@@ -89,6 +106,16 @@
 
     resizeObserver = new ResizeObserver(() => {
       updateContainerWidth();
+      // 视口尺寸变化后按新渲染尺寸重载当前页（防抖，命中缓存则零开销）
+      if (fitToWidth && $selectedPdfId) {
+        if (resizeReloadTimer) clearTimeout(resizeReloadTimer);
+        resizeReloadTimer = setTimeout(() => {
+          resizeReloadTimer = null;
+          if (computeRenderDimension() !== lastRequestedDimension) {
+            void loadPage(currentPage);
+          }
+        }, 200);
+      }
     });
 
     if (contentElement) {
@@ -99,6 +126,10 @@
       if (resizeObserver) {
         resizeObserver.disconnect();
       }
+      if (resizeReloadTimer) {
+        clearTimeout(resizeReloadTimer);
+        resizeReloadTimer = null;
+      }
     };
   });
 
@@ -106,20 +137,19 @@
     if (!$selectedPdfId || page < 1 || page > pageCount) return;
 
     const pdfId = $selectedPdfId!;
-    const key = pageCacheKey(pdfId, page);
-
-    // 识别质量信息与页面渲染解耦：命中缓存也要重新取（换页后提示要跟着换）
-    void refreshPageOcrInfo(pdfId, page);
+    const dimension = computeRenderDimension();
+    const key = pageCacheKey(pdfId, page, dimension);
+    const seq = ++renderRequestSeq;
 
     // 命中缓存：直接展示，不重复调用后端渲染
     const cached = pageCache.get(key);
     if (cached) {
-      // 提升为最近使用
-      cachePage(pdfId, page, cached);
+      cachePage(key, cached);
       imageSrc = cached;
       isLoading = false;
       error = null;
       lastLoadedPdfId = pdfId;
+      lastRequestedDimension = dimension;
       await tick();
       updateContainerWidth();
       return;
@@ -128,37 +158,90 @@
     isLoading = true;
     error = null;
     lastLoadedPdfId = pdfId;
+    lastRequestedDimension = dimension;
 
     try {
-      const rendered = await renderPdfPage(pdfId, page);
-      cachePage(pdfId, page, rendered);
+      const rendered = await renderPdfPage(pdfId, page, dimension);
+      // 期间用户可能已翻页/切文档/再次缩放：丢弃过期响应
+      if (seq !== renderRequestSeq) return;
+      cachePage(key, rendered);
       imageSrc = rendered;
       await tick();
+      if (seq !== renderRequestSeq) return;
       updateContainerWidth();
     } catch (e) {
+      if (seq !== renderRequestSeq) return;
       error = '加载页面失败: ' + e;
       imageSrc = null;
     } finally {
-      isLoading = false;
+      if (seq === renderRequestSeq) {
+        isLoading = false;
+      }
     }
   }
 
   /** 本页识别质量（低置信丢弃行数 / 是否存有坐标）；失败静默，不影响预览 */
   let pageOcrInfo: PageOcrInfo | null = null;
+  // 以 pdfId:page:indexRevision 为 key 缓存：翻回旧页/未重索引时不重复请求，重索引后自动失效
+  const pageOcrInfoCache = new Map<string, PageOcrInfo>();
+  const PAGE_OCR_INFO_CACHE_LIMIT = 400;
+  let pageOcrInfoRequestSeq = 0;
 
-  async function refreshPageOcrInfo(pdfId: number, page: number) {
+  function pageOcrInfoKey(pdfId: number, page: number, revision: number): string {
+    return `${pdfId}:${page}:${revision}`;
+  }
+
+  function readCachedPageOcrInfo(key: string): PageOcrInfo | null {
+    const cached = pageOcrInfoCache.get(key);
+    if (cached === undefined) return null;
+    // LRU 提升
+    pageOcrInfoCache.delete(key);
+    pageOcrInfoCache.set(key, cached);
+    return cached;
+  }
+
+  function cachePageOcrInfo(key: string, info: PageOcrInfo) {
+    if (pageOcrInfoCache.has(key)) pageOcrInfoCache.delete(key);
+    pageOcrInfoCache.set(key, info);
+    while (pageOcrInfoCache.size > PAGE_OCR_INFO_CACHE_LIMIT) {
+      const oldest = pageOcrInfoCache.keys().next().value;
+      if (oldest === undefined) break;
+      pageOcrInfoCache.delete(oldest);
+    }
+  }
+
+  async function refreshPageOcrInfo(revision: number, pdfId: number, page: number) {
+    const key = pageOcrInfoKey(pdfId, page, revision);
+    const cached = readCachedPageOcrInfo(key);
+    if (cached) {
+      pageOcrInfo = cached;
+      return;
+    }
+
+    const seq = ++pageOcrInfoRequestSeq;
+    if (pdfId === $selectedPdfId && page === currentPage) {
+      pageOcrInfo = null;
+    }
     try {
       const info = await getPageOcrInfo(pdfId, page);
       // 期间用户可能已经翻页，丢弃过期响应
+      if (seq !== pageOcrInfoRequestSeq) return;
+      cachePageOcrInfo(key, info);
       if (pdfId === $selectedPdfId && page === currentPage) {
         pageOcrInfo = info;
       }
     } catch (e) {
+      if (seq !== pageOcrInfoRequestSeq) return;
       console.warn('获取页面识别信息失败:', e);
       if (pdfId === $selectedPdfId && page === currentPage) {
         pageOcrInfo = null;
       }
     }
+  }
+
+  // 识别质量信息与渲染解耦：页/文档/索引版本变化时刷新（同 key 直接命中缓存）
+  $: if ($indexRevision, $selectedPdfId && pageCount > 0 && currentPage >= 1) {
+    void refreshPageOcrInfo($indexRevision, $selectedPdfId, currentPage);
   }
 
   // 识别质量提示（可能漏字）——只统计本次升级后识别过的页

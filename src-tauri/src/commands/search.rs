@@ -43,7 +43,12 @@ pub fn refill_index_from_db(
         )
         .map_err(|e| format!("准备回填查询失败: {}", e))?;
 
-    let entries: Vec<PageIndexEntry> = stmt
+    // 回填前记录索引是否为空：全新空索引走纯追加，部分索引走逐页幂等覆盖。
+    // 两者都通过流式分批接口消费查询迭代器，不再把所有页文本一次性读入 Vec。
+    let before = search_service.doc_count();
+    let empty_index = before == 0;
+
+    let rows = stmt
         .query_map([], |row| {
             Ok(PageIndexEntry {
                 page_id: row.get::<_, i64>(0)? as u64,
@@ -54,23 +59,28 @@ pub fn refill_index_from_db(
                 content: row.get::<_, String>(5)?,
             })
         })
-        .map_err(|e| format!("执行回填查询失败: {}", e))?
-        .filter_map(|r| r.ok())
-        .collect();
+        .map_err(|e| format!("执行回填查询失败: {}", e))?;
+    let entries = rows.filter_map(|r| r.ok());
 
-    if entries.is_empty() {
+    let count = if empty_index {
+        search_service
+            .append_pages_streaming(entries)
+            .map_err(|e| format!("空索引回填失败: {}", e))?
+    } else {
+        search_service
+            .replace_pages_streaming(entries)
+            .map_err(|e| format!("增量回填索引失败: {}", e))?
+    };
+    if count == 0 {
         return Ok(0);
     }
 
-    let count = entries.len();
-    search_service
-        .replace_pages(&entries)
-        .map_err(|e| format!("回填索引失败: {}", e))?;
     info!(
-        "索引已从数据库补齐: 写入 {} 页（回填前索引 {} 页 / 数据库应有 {} 页）",
+        "索引已从数据库补齐: 写入 {} 页（回填前索引 {} 页 / 数据库应有 {} 页，模式={}）",
         count,
-        search_service.doc_count().saturating_sub(count as u64),
-        expected
+        before,
+        expected,
+        if empty_index { "append" } else { "replace" }
     );
     Ok(count)
 }

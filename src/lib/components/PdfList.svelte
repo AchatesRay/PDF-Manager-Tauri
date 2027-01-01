@@ -2,7 +2,9 @@
   import { pdfList, selectedPdfId, selectedFolderId, isLoading, selectedPdfPath, selectedPdfPageCount, ocrProgress, indexProgress, indexRevision, folders, ocrModelStatus, ocrQueue, searchResults, filenameSearchResults, pageHighlight, revealPdfId, showKeyPageMap, keyPageMapPdfId, showSearchResults, searchMode, searchRevision } from '../stores';
   import { getPdfList, addPdf, deletePdf, getPdfDetail, startIndex, getOcrStatus, getOcrQueueStatus, cancelOcrTask, cancelIndexJob, movePdfs, getFolders, importPdfFolder } from '../api';
   import type { FolderImportProgress, IndexProgress, PdfInfo } from '../api';
+  import { buildFolderIndex } from '../folderIndex';
   import { onMount, tick } from 'svelte';
+  import { get } from 'svelte/store';
   import { listen } from '@tauri-apps/api/event';
   import { open, message } from '@tauri-apps/plugin-dialog';
   import { safeConfirm } from '../dialog';
@@ -20,6 +22,13 @@
   let listElement: HTMLUListElement | null = null;
   let revealFlashTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // ===== 虚拟滚动（固定行高，仅渲染视口附近条目） =====
+  const ROW_HEIGHT = 46; // PdfListItem 固定 42px + margin-bottom 4px
+  const OVERSCAN = 6;
+  let scrollTop = 0;
+  let viewportHeight = 600;
+  let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+
   $: if ($revealPdfId !== null) {
     const targetId = $revealPdfId;
     revealPdfId.set(null);
@@ -29,6 +38,17 @@
   async function scrollToPdf(id: number) {
     await tick();
     if (!listElement) return;
+
+    // 虚拟列表只渲染视口附近行，先按固定行高把目标行滚入渲染窗口
+    const index = filteredPdfs.findIndex(p => p.id === id);
+    if (index >= 0) {
+      const targetTop = index * ROW_HEIGHT;
+      const offset = Math.max(0, (viewportHeight - ROW_HEIGHT) / 2);
+      const nextTop = Math.max(0, targetTop - offset);
+      scrollTop = nextTop;
+      listElement.scrollTop = nextTop;
+      await tick();
+    }
 
     let item = listElement.querySelector<HTMLElement>(`[data-pdf-id="${id}"]`);
     if (!item) {
@@ -44,6 +64,35 @@
     revealFlashTimer = setTimeout(() => {
       item?.classList.remove('reveal-flash');
     }, 1400);
+  }
+
+  function handleListScroll() {
+    if (listElement) scrollTop = listElement.scrollTop;
+  }
+
+  function measureViewport(node: HTMLElement) {
+    const update = () => {
+      viewportHeight = node.clientHeight || viewportHeight;
+    };
+    update();
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(update);
+      observer.observe(node);
+    }
+    return {
+      destroy() {
+        observer?.disconnect();
+      },
+    };
+  }
+
+  function scheduleReload() {
+    if (reloadTimer) clearTimeout(reloadTimer);
+    reloadTimer = setTimeout(() => {
+      reloadTimer = null;
+      void loadPdfs();
+    }, 300);
   }
 
   // ===== 导入本地文件夹状态 =====
@@ -85,6 +134,8 @@
 
     // 每个 pdf 上一次已知状态，用于检测转换以触发列表/队列刷新
     const lastStatus = new Map<number, string>();
+    // 记录本次索引任务的最后运行阶段，用于完成事件里推断 index_state
+    const lastIndexPhase = new Map<number, string>();
 
     listen<OcrProgress>('ocr-progress', (event) => {
       const progress = event.payload;
@@ -138,14 +189,61 @@
         next.set(progress.pdf_id, progress);
         return next;
       });
-      indexRevision.update(n => n + 1);
-      if (
+      const isFinal =
         progress.status === 'done' ||
         progress.status === 'error' ||
-        progress.status === 'cancelled' ||
-        progress.phase === 'partial_error'
-      ) {
-        loadPdfs();
+        progress.status === 'cancelled';
+      // 阶段变化/终态才递增版本号：避免每页进度都让预览页 OCR 信息缓存与关键页地图失效
+      const phaseChanged = lastIndexPhase.get(progress.pdf_id) !== progress.phase;
+      if (phaseChanged || isFinal) {
+        indexRevision.update(n => n + 1);
+      }
+      if (!isFinal) {
+        lastIndexPhase.set(progress.pdf_id, progress.phase);
+        return;
+      }
+
+      // 批量索引时不再每个 PDF 完成都全量重拉列表：先就地更新当前行，
+      // 等全部任务结束后再统一对齐一次后端。
+      const prevPhase = lastIndexPhase.get(progress.pdf_id) ?? '';
+      lastIndexPhase.delete(progress.pdf_id);
+      pdfList.update(list => {
+        let changed = false;
+        const next = list.map(pdf => {
+          if (pdf.id !== progress.pdf_id) return pdf;
+          let status: PdfInfo['status'] = pdf.status;
+          let indexState = pdf.index_state;
+          if (progress.status === 'cancelled' || progress.phase === 'cancelled') {
+            status = 'pending';
+            indexState = 'cancelled';
+          } else if (progress.status === 'error' || progress.phase === 'partial_error') {
+            status = 'error';
+            indexState = 'partial_error';
+          } else {
+            status = 'done';
+            if (prevPhase === 'full_processing') indexState = 'full_ready';
+            else if (prevPhase === 'key_pages_processing') indexState = 'key_pages_ready';
+            else indexState = 'full_ready';
+          }
+          const indexedPages = progress.processed_pages;
+          if (
+            pdf.status === status &&
+            pdf.index_state === indexState &&
+            pdf.indexed_pages === indexedPages
+          ) {
+            return pdf;
+          }
+          changed = true;
+          return { ...pdf, status, index_state: indexState, indexed_pages: indexedPages };
+        });
+        return changed ? next : list;
+      });
+
+      const stillActive = Array.from(get(indexProgress).values()).some(
+        p => p.status === 'processing' || p.status === 'analyzing' || p.status === 'queued'
+      );
+      if (!stillActive) {
+        scheduleReload();
       }
     }).then(unlisten => unlistenIndex = unlisten);
 
@@ -165,6 +263,10 @@
       unlistenQueued?.();
       unlistenImport?.();
       unlistenIndex?.();
+      if (reloadTimer) {
+        clearTimeout(reloadTimer);
+        reloadTimer = null;
+      }
     };
   });
 
@@ -505,20 +607,14 @@
     return idx >= 0 ? idx + 1 : null;
   }
 
-  // 递归获取文件夹及其所有子文件夹的 ID
-  function getAllFolderIds(folderId: number): number[] {
-    const ids = [folderId];
-    const children = $folders.filter(f => f.parent_id === folderId);
-    for (const child of children) {
-      ids.push(...getAllFolderIds(child.id));
-    }
-    return ids;
-  }
-
   // 未搜索时按左侧当前目录（含子目录）显示；搜索激活时只显示与搜索结果相关的文件。
-  $: folderPdfs = $selectedFolderId === null
+  $: folderIndex = buildFolderIndex($folders);
+  $: selectedSubtreeIds = $selectedFolderId === null
+    ? null
+    : folderIndex.getSubtreeIds($selectedFolderId);
+  $: folderPdfs = selectedSubtreeIds === null
     ? $pdfList
-    : $pdfList.filter(p => getAllFolderIds($selectedFolderId!).includes(p.folder_id ?? 0));
+    : $pdfList.filter(p => selectedSubtreeIds.has(p.folder_id ?? 0));
 
   $: searchPdfs = (() => {
     if (!$showSearchResults) return [];
@@ -548,13 +644,28 @@
 
   $: filteredPdfs = $showSearchResults ? searchPdfs : folderPdfs;
 
-  // 搜索/目录上下文变化时清除旧选择，避免批量操作误伤已不在列表里的文件。
+  // 虚拟滚动窗口：只渲染视口上下各 OVERSCAN 行，其余用占位高度撑开滚动条。
+  $: visibleStart = Math.max(
+    0,
+    Math.min(filteredPdfs.length, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)
+  );
+  $: visibleEnd = Math.min(
+    filteredPdfs.length,
+    Math.max(visibleStart, Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN)
+  );
+  $: visiblePdfs = filteredPdfs.slice(visibleStart, visibleEnd);
+  $: topSpacerHeight = visibleStart * ROW_HEIGHT;
+  $: bottomSpacerHeight = Math.max(0, (filteredPdfs.length - visibleEnd) * ROW_HEIGHT);
+
+  // 搜索/目录上下文变化时清除旧选择与滚动位置，避免批量操作误伤已不在列表里的文件。
   let lastListContext = '';
   $: {
     const context = `${$showSearchResults ? 'search' : 'folder'}|${$searchMode}|${$searchRevision}|${$selectedFolderId ?? 'all'}`;
     if (context !== lastListContext) {
       lastListContext = context;
       selectedIds = [];
+      scrollTop = 0;
+      if (listElement) listElement.scrollTop = 0;
     }
   }
 
@@ -669,8 +780,16 @@
       {/if}
     </div>
   {:else}
-    <ul class="list" bind:this={listElement}>
-      {#each filteredPdfs as pdf}
+    <ul
+      class="list"
+      bind:this={listElement}
+      use:measureViewport
+      on:scroll={handleListScroll}
+    >
+      {#if topSpacerHeight > 0}
+        <li class="v-spacer" style="height: {topSpacerHeight}px" aria-hidden="true"></li>
+      {/if}
+      {#each visiblePdfs as pdf (pdf.id)}
         <PdfListItem
           {pdf}
           active={$selectedPdfId === pdf.id}
@@ -686,14 +805,17 @@
           onShowMap={handleShowMap}
         />
       {/each}
+      {#if bottomSpacerHeight > 0}
+        <li class="v-spacer" style="height: {bottomSpacerHeight}px" aria-hidden="true"></li>
+      {/if}
     </ul>
   {/if}
 </div>
 
 <!-- 批量移动：目标文件夹选择 -->
 {#if showMoveDialog}
-  <div class="move-overlay" on:click={() => showMoveDialog = false}>
-    <div class="move-dialog" on:click|stopPropagation>
+  <div class="move-overlay" role="presentation" on:click|self={() => showMoveDialog = false}>
+    <div class="move-dialog" role="dialog" aria-modal="true" aria-label="移动到文件夹">
       <h4>移动 {selectedIds.length} 个 PDF 到</h4>
       <ul class="folder-pick">
         {#each $folders as folder}
@@ -840,6 +962,14 @@
     margin: 0;
     flex: 1;
     overflow-y: auto;
+    overflow-anchor: none;
+  }
+
+  .v-spacer {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    pointer-events: none;
   }
 
   /* 搜索结果定位后的短暂描边提示（子组件根节点，需全局选择器） */

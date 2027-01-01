@@ -1,6 +1,6 @@
 <script lang="ts">
   import { searchResults, selectedPdfId, selectedFolderId, revealPdfId, showSearchResults, searchMode, filenameSearchResults, selectedPdfPath, jumpToPage, selectedPdfPageCount, folders, searchQuery, pageHighlight, searchRevision, searchCoverageNotice } from '../stores';
-  import type { SearchResult, PdfInfo } from '../api';
+  import type { SearchResult, PdfInfo, MatchRect, PdfDetail } from '../api';
   import { getPdfDetail, getPageMatches } from '../api';
   import { onMount } from 'svelte';
 
@@ -24,8 +24,78 @@
   let resizeStartX = 0;
   let resizeStartWidth = 0;
 
+  // ===== P1-6：搜索导航缓存（小容量 LRU，避免同页切命中/同一 PDF 反复 IPC） =====
+  const PAGE_MATCHES_CACHE_LIMIT = 64;
+  const PDF_DETAIL_CACHE_LIMIT = 64;
+  const pageMatchesCache = new Map<string, MatchRect[]>();
+  const pageMatchesInFlight = new Map<string, Promise<MatchRect[]>>();
+  const pdfDetailCache = new Map<number, PdfDetail>();
+
+  function touchPageMatchesCache(key: string, rects: MatchRect[]): void {
+    if (pageMatchesCache.has(key)) pageMatchesCache.delete(key);
+    pageMatchesCache.set(key, rects);
+    while (pageMatchesCache.size > PAGE_MATCHES_CACHE_LIMIT) {
+      const oldest = pageMatchesCache.keys().next().value;
+      if (oldest === undefined) break;
+      pageMatchesCache.delete(oldest);
+    }
+  }
+
+  async function getPageMatchesCached(pdfId: number, pageNumber: number, query: string): Promise<MatchRect[]> {
+    const key = `${pdfId}:${pageNumber}:${query}`;
+    const hit = pageMatchesCache.get(key);
+    if (hit !== undefined) {
+      touchPageMatchesCache(key, hit);
+      return hit;
+    }
+    const pending = pageMatchesInFlight.get(key);
+    if (pending) return pending;
+    const promise = getPageMatches(pdfId, pageNumber, query)
+      .then(rects => {
+        pageMatchesInFlight.delete(key);
+        touchPageMatchesCache(key, rects);
+        return rects;
+      })
+      .catch(err => {
+        pageMatchesInFlight.delete(key);
+        throw err;
+      });
+    pageMatchesInFlight.set(key, promise);
+    return promise;
+  }
+
+  async function getPdfDetailCached(pdfId: number): Promise<PdfDetail> {
+    const hit = pdfDetailCache.get(pdfId);
+    if (hit) {
+      pdfDetailCache.delete(pdfId);
+      pdfDetailCache.set(pdfId, hit);
+      return hit;
+    }
+    const detail = await getPdfDetail(pdfId);
+    pdfDetailCache.set(pdfId, detail);
+    while (pdfDetailCache.size > PDF_DETAIL_CACHE_LIMIT) {
+      const oldest = pdfDetailCache.keys().next().value;
+      if (oldest === undefined) break;
+      pdfDetailCache.delete(oldest);
+    }
+    return detail;
+  }
+
   function clampFilenameWidth(width: number): number {
     return Math.max(FILENAME_MIN_WIDTH, Math.min(FILENAME_MAX_WIDTH, width));
+  }
+
+  function handleResizeKeydown(e: KeyboardEvent) {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    e.stopPropagation();
+    const delta = e.key === 'ArrowLeft' ? -16 : 16;
+    filenameWidth = clampFilenameWidth(filenameWidth + delta);
+    try {
+      localStorage.setItem(FILENAME_WIDTH_KEY, String(filenameWidth));
+    } catch (err) {
+      console.error('Failed to save filename width:', err);
+    }
   }
 
   function startResize(e: MouseEvent) {
@@ -109,9 +179,35 @@
   $: groupedResults = groupSearchResults($searchResults);
 
   function findMatchPosition(globalIndex: number): { resultIndex: number; inPageIndex: number } {
-    for (let i = 0; i < $searchResults.length; i++) {
+    const results = $searchResults;
+    const n = results.length;
+    if (n === 0) return { resultIndex: 0, inPageIndex: 0 };
+
+    // P1-6：cumulativeMatches 非递减，二分找最后一个 cum <= globalIndex 的页结果。
+    let lo = 0;
+    let hi = n - 1;
+    let candidate = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (cumulativeMatches[mid] <= globalIndex) {
+        if ((results[mid].match_count || 0) > 0) candidate = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (candidate >= 0) {
+      const cum = cumulativeMatches[candidate];
+      const count = results[candidate].match_count || 0;
+      if (globalIndex < cum + count) {
+        return { resultIndex: candidate, inPageIndex: globalIndex - cum };
+      }
+    }
+
+    // 兜底（越界/零匹配页夹缝）：保持与旧线性实现一致的默认值。
+    for (let i = 0; i < n; i++) {
       const cum = cumulativeMatches[i];
-      const count = $searchResults[i].match_count || 0;
+      const count = results[i].match_count || 0;
       if (count > 0 && globalIndex >= cum && globalIndex < cum + count) {
         return { resultIndex: i, inPageIndex: globalIndex - cum };
       }
@@ -124,6 +220,10 @@
   // 不会重置导航、旧高亮会残留在预览上）
   $: if ($searchResults.length > 0 && $searchRevision !== lastSearchRevision) {
     lastSearchRevision = $searchRevision;
+    // 新搜索开始时丢弃导航缓存，避免文件变更/重识别后命中旧坐标或旧详情。
+    pageMatchesCache.clear();
+    pageMatchesInFlight.clear();
+    pdfDetailCache.clear();
     currentMatchIndex = 0;
     currentPdfId = null;
     currentPageNumber = null;
@@ -144,7 +244,7 @@
       currentPdfId = result.pdf_id;
       currentPageNumber = result.page_number;
       try {
-        const detail = await getPdfDetail(result.pdf_id);
+        const detail = await getPdfDetailCached(result.pdf_id);
         selectedPdfId.set(result.pdf_id);
         selectedPdfPath.set(detail.storage_path);
         selectedPdfPageCount.set(detail.page_count);
@@ -159,11 +259,12 @@
     // 刷新预览高亮（必须在页变更 if 之外：同页翻「下一个」也要切换焦点）。
     // 旧数据无坐标 → rects=[] → 预览不高亮，导航不受影响（方案甲：force 重识别产出坐标）。
     try {
-      const rects = await getPageMatches(result.pdf_id, result.page_number, $searchQuery.trim());
+      const query = $searchQuery.trim();
+      const rects = await getPageMatchesCached(result.pdf_id, result.page_number, query);
       pageHighlight.set({
         pdfId: result.pdf_id,
         page: result.page_number,
-        query: $searchQuery.trim(),
+        query,
         rects,
         activeIndex: inPageIndex,
       });
@@ -175,6 +276,10 @@
     return true;
   }
 
+  // P1-6：目录索引预计算一次，folderContains / getFolderPath 共用，避免重复 $folders.find。
+  $: folderById = new Map($folders.map(f => [f.id, f] as const));
+  $: folderParentById = new Map($folders.map(f => [f.id, f.parent_id] as const));
+
   // 判断 folderId 是否在 ancestorId 目录子树内（含自身）。
   function folderContains(ancestorId: number, folderId: number | null): boolean {
     if (folderId === null) return false;
@@ -183,9 +288,8 @@
     while (currentId !== null && !seen.has(currentId)) {
       if (currentId === ancestorId) return true;
       seen.add(currentId);
-      const folder = $folders.find(f => f.id === currentId);
-      if (!folder) return false;
-      currentId = folder.parent_id;
+      if (!folderParentById.has(currentId)) return false;
+      currentId = folderParentById.get(currentId) ?? null;
     }
     return false;
   }
@@ -223,7 +327,7 @@
 
   async function handleFilenameResultClick(pdf: PdfInfo) {
     try {
-      const detail = await getPdfDetail(pdf.id);
+      const detail = await getPdfDetailCached(pdf.id);
       selectedPdfId.set(pdf.id);
       selectedPdfPath.set(detail.storage_path);
       selectedPdfPageCount.set(detail.page_count);
@@ -268,20 +372,16 @@
   function getFolderPath(folderId: number | null): string {
     if (folderId === null) return '/';
 
-    const folderMap = new Map<number, { name: string; parent_id: number | null }>();
-    $folders.forEach(f => folderMap.set(f.id, { name: f.name, parent_id: f.parent_id }));
-
     const path: string[] = [];
     let currentId: number | null = folderId;
+    const seen = new Set<number>();
 
-    while (currentId !== null) {
-      const folder = folderMap.get(currentId);
-      if (folder) {
-        path.unshift(folder.name);
-        currentId = folder.parent_id;
-      } else {
-        break;
-      }
+    while (currentId !== null && !seen.has(currentId)) {
+      seen.add(currentId);
+      const folder = folderById.get(currentId);
+      if (!folder) break;
+      path.unshift(folder.name);
+      currentId = folder.parent_id;
     }
 
     return '/' + path.join('/');
@@ -348,17 +448,28 @@
             {@const displayInPageIndex = isActive ? currentInPageIndex : 0}
             <li
               class:active={isActive}
+              role="option"
+              aria-selected={isActive}
+              tabindex="0"
               on:click={() => handleResultClick(groupIndex)}
+              on:keydown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  handleResultClick(groupIndex);
+                }
+              }}
             >
               <span class="filename" style="width: {filenameWidth}px" title={group.filename}>{group.filename}</span>
-              <div
+              <button
+                type="button"
                 class="col-resizer"
-                role="separator"
-                aria-orientation="vertical"
+                aria-label="调整文件名列宽（方向键）"
                 title="拖动调整文件名列宽"
                 on:mousedown={startResize}
                 on:click|stopPropagation={() => {}}
-              ></div>
+                on:keydown={handleResizeKeydown}
+              ></button>
               <span class="snippet">
                 {@html renderSnippet(displayResult.snippet, isActive, displayInPageIndex)}
               </span>
@@ -387,7 +498,19 @@
         </div>
         <ul class="result-list filename-list">
           {#each $filenameSearchResults as pdf}
-            <li on:click={() => handleFilenameResultClick(pdf)}>
+            <li
+              role="option"
+              aria-selected={$selectedPdfId === pdf.id}
+              tabindex="0"
+              on:click={() => handleFilenameResultClick(pdf)}
+              on:keydown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  handleFilenameResultClick(pdf);
+                }
+              }}
+            >
               <div class="file-info">
                 <span class="filename" title={pdf.filename}>{pdf.filename}</span>
                 <span class="folder-path">{getFolderPath(pdf.folder_id)}</span>
@@ -549,6 +672,10 @@
     align-self: stretch;
     margin: -6px 0;
     cursor: col-resize;
+    border: none;
+    padding: 0;
+    background: transparent;
+    appearance: none;
     position: relative;
     flex-shrink: 0;
     display: flex;

@@ -168,8 +168,8 @@
 </script>
 
 {#if $showKeyPageMap}
-  <div class="map-overlay" on:click={close}>
-    <div class="map-dialog" on:click|stopPropagation>
+  <div class="map-overlay" role="presentation" on:click|self={close}>
+    <div class="map-dialog" role="dialog" aria-modal="true" aria-label="关键页地图">
       <div class="map-head">
         <div>
           <h3>关键页地图</h3>

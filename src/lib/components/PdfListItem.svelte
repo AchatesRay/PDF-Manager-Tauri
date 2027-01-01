@@ -14,6 +14,14 @@
   export let onDelete: (id: number) => void;
   export let onShowMap: (id: number) => void = () => {};
 
+  function handleItemKeydown(e: KeyboardEvent) {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onSelect(pdf.id);
+    }
+  }
+
   function getIndexStateText(state?: string, indexed: number = 0, total: number = 0): string {
     switch (state) {
       case 'analyzing': return '分析中';
@@ -54,7 +62,11 @@
   data-pdf-id={pdf.id}
   class:active={active}
   class:checked={checked}
+  role="option"
+  aria-selected={active}
+  tabindex="0"
   on:click={() => onSelect(pdf.id)}
+  on:keydown={handleItemKeydown}
 >
   {#if selectable}
     <input
@@ -75,6 +87,8 @@
         {indexLabel || getStatusText(pdf.status)}
         {#if progress && (progress.status === 'processing' || progress.status === 'analyzing')}
           ({progress.current}/{progress.total})
+        {:else if progress && progress.status === 'queued'}
+          （排队中）
         {/if}
       </span>
     </span>
@@ -120,6 +134,9 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    height: 42px;
+    box-sizing: border-box;
+    overflow: hidden;
     padding: 8px 10px;
     background: var(--bg-secondary, #ffffff);
     border: 1px solid var(--border-light, #f3f4f6);

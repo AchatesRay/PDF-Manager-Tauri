@@ -7,6 +7,7 @@
   import FolderNode from './FolderNode.svelte';
   import { showSettings } from '../stores';
   import type { Folder } from '../api';
+  import { buildFolderIndex, computeFolderStats, computeAllPdfStats } from '../folderIndex';
 
   interface TreeNode extends Folder {
     children: TreeNode[];
@@ -38,12 +39,16 @@
   }
 
   $: treeNodes = buildTree($folders);
+  // 目录索引与统计一次预计算，避免每个节点/每次目录切换重复递归扫描。
+  $: folderIndex = buildFolderIndex($folders);
+  $: folderStats = computeFolderStats(folderIndex, $pdfList);
+  $: allStats = computeAllPdfStats($pdfList);
 
   // 选中项变化时自动展开其所有祖先（如导入文件夹后程序化选中新分类），
   // 否则新分类位于折叠的父目录下时，树中看不到当前选中项。
   $: if ($selectedFolderId !== null) {
     const toExpand = new Set(expandedFolders);
-    let current = $folders.find(f => f.id === $selectedFolderId);
+    let current = folderIndex.byId.get($selectedFolderId);
     let changed = false;
 
     while (current && current.parent_id != null) {
@@ -52,7 +57,7 @@
         toExpand.add(parentId);
         changed = true;
       }
-      current = $folders.find(f => f.id === parentId);
+      current = folderIndex.byId.get(parentId);
     }
 
     if (changed) {
@@ -163,38 +168,8 @@
     }
   }
 
-  // 递归获取文件夹及其所有子文件夹的 ID
-  function getAllFolderIds(folderId: number | null): number[] {
-    if (folderId === null) {
-      return $folders.map(f => f.id);
-    }
-
-    const ids = [folderId];
-    const children = $folders.filter(f => f.parent_id === folderId);
-    for (const child of children) {
-      ids.push(...getAllFolderIds(child.id));
-    }
-    return ids;
-  }
-
-  // 获取文件夹的文件数量（包括子文件夹）
-  function getPdfCount(folderId: number | null): number {
-    const ids = getAllFolderIds(folderId);
-    return $pdfList.filter(p => ids.includes(p.folder_id ?? 0)).length;
-  }
-
-  // 获取文件夹的OCR统计（包括子文件夹）
-  function getFolderOcrStats(folderId: number | null): { ocrCount: number; totalCount: number } {
-    const ids = getAllFolderIds(folderId);
-    const pdfs = $pdfList.filter(p => ids.includes(p.folder_id ?? 0));
-    return {
-      ocrCount: pdfs.filter(p => p.status === 'done').length,
-      totalCount: pdfs.length
-    };
-  }
-
   async function handleDelete(id: number) {
-    const folder = $folders.find(f => f.id === id);
+    const folder = folderIndex.byId.get(id);
     const folderName = folder?.name || '此文件夹';
 
     const confirmed = await safeConfirm(`确定要删除文件夹 "${folderName}" 吗？`, {
@@ -219,13 +194,13 @@
     selectedFolderId.set(id);
   }
 
-  // 响应式计算 - 显式依赖 $pdfList 确保更新
-  $: allStats = (() => {
-    // 直接访问 $pdfList 确保响应式依赖
-    const pdfs = $pdfList;
-    const folders = $folders;
-    return getFolderOcrStats(null);
-  })();
+  function handleAllFilesKeydown(e: KeyboardEvent) {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      selectFolder(null);
+    }
+  }
 
   $: showNewFolderAtRoot = showNewFolder && newFolderParentId === null;
 </script>
@@ -250,11 +225,15 @@
   </div>
 
   <ul class="folder-list">
-    <li
-      class="folder-item"
-      class:active={$selectedFolderId === null}
-      on:click={() => selectFolder(null)}
-    >
+      <li
+        class="folder-item"
+        class:active={$selectedFolderId === null}
+        role="treeitem"
+        aria-selected={$selectedFolderId === null}
+        tabindex="0"
+        on:click={() => selectFolder(null)}
+        on:keydown={handleAllFilesKeydown}
+      >
       <svg class="folder-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
       </svg>
@@ -270,8 +249,7 @@
         level={0}
         onDelete={handleDelete}
         onAddSubfolder={handleAddSubfolder}
-        {getPdfCount}
-        {getFolderOcrStats}
+        {folderStats}
         newFolderParentId={newFolderParentId}
         newFolderName={newFolderName}
         {selectedStoragePath}

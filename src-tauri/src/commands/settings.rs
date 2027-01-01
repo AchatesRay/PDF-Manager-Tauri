@@ -1,8 +1,9 @@
 use crate::db::{Db, checkpoint_wal, get_setting, set_setting, SETTING_DATA_DIR, SETTING_DATA_DIR_MIGRATE_FROM, SETTING_PDF_READER, SETTING_OCR_MAX_IMAGE_DIMENSION, SETTING_OCR_PREPROCESS_MODE, default_data_dir};
 use crate::services::ocr_service::PreprocessMode;
-use tauri::State;
+use tauri::{Emitter, Manager, State};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 /// 默认最大图像尺寸。
@@ -32,6 +33,188 @@ pub struct AppSettings {
 const MIGRATE_SUBDIRS: [&str; 3] = ["pdfs", "thumbnails", "index"];
 /// 需要迁移的 DB 文件（WAL 三件套）
 const MIGRATE_DB_FILES: [&str; 3] = ["pdf-manager.db", "pdf-manager.db-wal", "pdf-manager.db-shm"];
+
+/// 数据目录迁移进度事件载荷（事件名：`data-dir-migrate-progress`）。
+#[derive(Debug, Clone, Serialize)]
+pub struct DataDirMigrateProgress {
+    /// checking / copying_db / copying_files / verifying / promoting / done / error
+    pub phase: String,
+    /// 当前正在复制的文件名（可选）
+    pub current_file: Option<String>,
+    pub copied_files: u64,
+    pub total_files: u64,
+    pub copied_bytes: u64,
+    pub total_bytes: u64,
+    /// running / done / error
+    pub status: String,
+    pub message: Option<String>,
+}
+
+struct MigrateProgress<'a> {
+    app_handle: &'a tauri::AppHandle,
+    phase: String,
+    total_files: u64,
+    total_bytes: u64,
+    copied_files: u64,
+    copied_bytes: u64,
+    last_emit: Instant,
+}
+
+impl<'a> MigrateProgress<'a> {
+    fn new(app_handle: &'a tauri::AppHandle) -> Self {
+        let now = Instant::now();
+        Self {
+            app_handle,
+            phase: "checking".to_string(),
+            total_files: 0,
+            total_bytes: 0,
+            copied_files: 0,
+            copied_bytes: 0,
+            // 允许首次立即 emit
+            last_emit: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+        }
+    }
+
+    fn emit(&self, current_file: Option<String>, message: Option<String>) {
+        let _ = self.app_handle.emit(
+            "data-dir-migrate-progress",
+            DataDirMigrateProgress {
+                phase: self.phase.clone(),
+                current_file,
+                copied_files: self.copied_files,
+                total_files: self.total_files,
+                copied_bytes: self.copied_bytes,
+                total_bytes: self.total_bytes,
+                status: "running".to_string(),
+                message,
+            },
+        );
+    }
+
+    fn set_phase(&mut self, phase: &str, message: Option<String>) {
+        self.phase = phase.to_string();
+        self.last_emit = Instant::now();
+        self.emit(None, message);
+    }
+
+    /// 按时间节流（约 120ms 一次），避免小文件很多时事件风暴。
+    fn maybe_emit(&mut self, current_file: Option<String>) {
+        if self.last_emit.elapsed() >= Duration::from_millis(120) {
+            self.last_emit = Instant::now();
+            self.emit(current_file, None);
+        }
+    }
+}
+
+fn emit_migrate_terminal(
+    app_handle: &tauri::AppHandle,
+    phase: &str,
+    status: &str,
+    message: Option<String>,
+    progress: &MigrateProgress<'_>,
+) {
+    let _ = app_handle.emit(
+        "data-dir-migrate-progress",
+        DataDirMigrateProgress {
+            phase: phase.to_string(),
+            current_file: None,
+            copied_files: progress.copied_files,
+            total_files: progress.total_files,
+            copied_bytes: progress.copied_bytes,
+            total_bytes: progress.total_bytes,
+            status: status.to_string(),
+            message,
+        },
+    );
+}
+
+/// 带 1MB 用户态缓冲的文件复制：减少大文件系统调用次数，回退错误带上源/目标路径。
+fn copy_file_buffered(from: &Path, to: &Path) -> Result<u64, String> {
+    use std::io::{Read, Write};
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目录 {:?} 失败: {}", parent, e))?;
+    }
+    let mut src = std::fs::File::open(from)
+        .map_err(|e| format!("打开源文件 {:?} 失败: {}", from, e))?;
+    let mut dst = std::fs::File::create(to)
+        .map_err(|e| format!("创建目标文件 {:?} 失败: {}", to, e))?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut written = 0u64;
+    loop {
+        let n = src
+            .read(&mut buf)
+            .map_err(|e| format!("读取文件 {:?} 失败: {}", from, e))?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n])
+            .map_err(|e| format!("写入文件 {:?} 失败: {}", to, e))?;
+        written += n as u64;
+    }
+    dst.flush()
+        .map_err(|e| format!("刷新文件 {:?} 失败: {}", to, e))?;
+    Ok(written)
+}
+
+/// 递归统计目录下的文件数与总字节数（仅用于迁移进度分母，失败时返回已统计部分）。
+fn collect_dir_stats(dir: &Path) -> (u64, u64) {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(ft) if ft.is_dir() => {
+                    let (f, b) = collect_dir_stats(&path);
+                    files += f;
+                    bytes += b;
+                }
+                Ok(ft) if ft.is_file() => {
+                    files += 1;
+                    bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                }
+                _ => {}
+            }
+        }
+    }
+    (files, bytes)
+}
+
+/// 带进度的递归复制（仅用于 set_data_dir 的暂存区复制；其他场景继续用 copy_dir_recursive）。
+fn copy_dir_recursive_progress(
+    src: &Path,
+    dst: &Path,
+    progress: &mut MigrateProgress<'_>,
+) -> Result<u64, String> {
+    if !src.exists() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("创建目录 {:?} 失败: {}", dst, e))?;
+
+    let mut copied = 0u64;
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("读取目录 {:?} 失败: {}", src, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("读取目录项失败: {}", e))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("读取文件类型失败 {:?}: {}", from, e))?;
+        if file_type.is_dir() {
+            copied += copy_dir_recursive_progress(&from, &to, progress)?;
+        } else {
+            let size = copy_file_buffered(&from, &to)?;
+            copied += 1;
+            progress.copied_files += 1;
+            progress.copied_bytes += size;
+            progress.maybe_emit(Some(from.file_name().to_string_lossy().to_string()));
+        }
+    }
+    Ok(copied)
+}
 
 /// 规范化目录比较基准：去掉尾部分隔符（保留盘符根 `C:\` 原样，防止退化成盘符相对路径）
 fn normalize_dir(p: &Path) -> PathBuf {
@@ -519,12 +702,47 @@ pub fn get_settings(db: State<'_, Db>, app_handle: tauri::AppHandle) -> Result<A
 /// - 迁移失败 → **不保存设置**，旧环境零影响；
 /// - 设置双写（当前 DB + exe 引导 DB），否则重启后不生效/二次修改静默失效；
 /// - 写 `data_dir_migrate_from` 标记 → 启动期刷新复制（补迁本会话新数据）。
+/// 数据目录迁移后台化入口（P1-3）：重拷贝放入 spawn_blocking，不冻结 UI/IPC。
 #[tauri::command]
-pub fn set_data_dir(db: State<'_, Db>, app_handle: tauri::AppHandle, path: String) -> Result<(), String> {
+pub async fn set_data_dir(app_handle: tauri::AppHandle, path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || set_data_dir_blocking(&app_handle, path))
+        .await
+        .map_err(|e| format!("数据目录迁移任务执行失败: {}", e))?
+}
+
+fn set_data_dir_blocking(app_handle: &tauri::AppHandle, path: String) -> Result<(), String> {
+    let mut progress = MigrateProgress::new(app_handle);
+    progress.set_phase("checking", Some("正在检查目标目录与可用空间".to_string()));
+    let result = migrate_data_dir(app_handle, &path, &mut progress);
+    match &result {
+        Ok(()) => emit_migrate_terminal(
+            app_handle,
+            "done",
+            "done",
+            Some("数据目录迁移完成，重启应用后生效".to_string()),
+            &progress,
+        ),
+        Err(e) => emit_migrate_terminal(
+            app_handle,
+            "error",
+            "error",
+            Some(e.clone()),
+            &progress,
+        ),
+    }
+    result
+}
+
+fn migrate_data_dir(
+    app_handle: &tauri::AppHandle,
+    path: &str,
+    progress: &mut MigrateProgress<'_>,
+) -> Result<(), String> {
+    let db = app_handle.state::<Db>();
     info!("开始设置数据目录: {}", path);
 
     // 验证路径
-    let path_buf = PathBuf::from(&path);
+    let path_buf = PathBuf::from(path);
 
     // 检查路径是否有效
     if path.is_empty() {
@@ -578,8 +796,8 @@ pub fn set_data_dir(db: State<'_, Db>, app_handle: tauri::AppHandle, path: Strin
         set_setting(&conn, SETTING_DATA_DIR, &path)
             .map_err(|e| format!("保存设置失败: {}", e))?;
         drop(conn);
-        let guide = default_data_dir(&app_handle).join("pdf-manager.db");
-        write_guide_settings(&guide, Some(&path), None)?;
+        let guide = default_data_dir(app_handle).join("pdf-manager.db");
+        write_guide_settings(&guide, Some(path), None)?;
         return Ok(());
     }
 
@@ -613,6 +831,30 @@ pub fn set_data_dir(db: State<'_, Db>, app_handle: tauri::AppHandle, path: Strin
     let needed = source_data_size(&source_dir);
     ensure_free_space(&path_buf, needed)?;
 
+    // 统计进度分母：DB 三件套 + 三个迁移子目录（只读扫描，不改源数据）
+    let mut total_files = 0u64;
+    let mut total_bytes = 0u64;
+    for name in MIGRATE_DB_FILES {
+        let meta = source_dir.join(name);
+        if let Ok(m) = std::fs::metadata(&meta) {
+            if m.is_file() {
+                total_files += 1;
+                total_bytes += m.len();
+            }
+        }
+    }
+    for sub in MIGRATE_SUBDIRS {
+        let (files, bytes) = collect_dir_stats(&source_dir.join(sub));
+        total_files += files;
+        total_bytes += bytes;
+    }
+    progress.total_files = total_files;
+    progress.total_bytes = total_bytes;
+    progress.set_phase(
+        "copying_db",
+        Some("正在复制数据库文件（WAL 已合并）".to_string()),
+    );
+
     // ===== ① 先写入暂存目录，全部校验通过后再搬进目标根 =====
     // 这样中途失败时目标根保持干净（无半成品 db），重试不会被自己的残留挡住。
     park_stale_staging(&path_buf)?;
@@ -639,18 +881,29 @@ pub fn set_data_dir(db: State<'_, Db>, app_handle: tauri::AppHandle, path: Strin
         for name in MIGRATE_DB_FILES {
             let from = source_dir.join(name);
             if from.exists() {
-                if let Err(e) = std::fs::copy(&from, staging.join(name)) {
-                    drop(conn);
-                    error!("复制数据库文件失败: {:?}, {}", from, e);
-                    return Err(staging_note(format!("复制 {} 失败: {}", name, e)));
+                match copy_file_buffered(&from, &staging.join(name)) {
+                    Ok(size) => {
+                        progress.copied_files += 1;
+                        progress.copied_bytes += size;
+                        progress.maybe_emit(Some(name.to_string()));
+                    }
+                    Err(e) => {
+                        drop(conn);
+                        error!("复制数据库文件失败: {:?}, {}", from, e);
+                        return Err(staging_note(format!("复制 {} 失败: {}", name, e)));
+                    }
                 }
             }
         }
     } // ← 复制 DB 期间持有锁，结束后释放
 
     // 锁外复制子目录（pdfs/thumbnails/index —— 仅 PDF 相关资料）到暂存区
+    progress.set_phase(
+        "copying_files",
+        Some("正在复制 PDF、缩略图与搜索索引".to_string()),
+    );
     for sub in MIGRATE_SUBDIRS {
-        match copy_dir_recursive(&source_dir.join(sub), &staging.join(sub)) {
+        match copy_dir_recursive_progress(&source_dir.join(sub), &staging.join(sub), progress) {
             Ok(n) => debug!("迁移子目录 {} 到暂存区: {} 个文件", sub, n),
             Err(e) => {
                 error!("迁移子目录 {} 失败: {}", sub, e);
@@ -660,6 +913,10 @@ pub fn set_data_dir(db: State<'_, Db>, app_handle: tauri::AppHandle, path: Strin
     }
 
     // ===== ② 在暂存副本上修正绝对路径并校验（完整性 + 记录数）=====
+    progress.set_phase(
+        "verifying",
+        Some("正在校验迁移数据完整性与记录数".to_string()),
+    );
     if let Err(e) = fix_db_paths(&staging.join("pdf-manager.db"), &source_dir, &path_buf) {
         error!("修正暂存数据库路径失败: {}", e);
         return Err(staging_note(e));
@@ -668,6 +925,10 @@ pub fn set_data_dir(db: State<'_, Db>, app_handle: tauri::AppHandle, path: Strin
 
     // ===== ③ 搬入目标根：先子目录，写完成标记，最后移数据库三件套 =====
     // db 最后落地 = 目标根出现 db 时，其余数据必然已就位。
+    progress.set_phase(
+        "promoting",
+        Some("正在将暂存数据移入目标目录".to_string()),
+    );
     for sub in MIGRATE_SUBDIRS {
         promote_item(&staging.join(sub), &path_buf.join(sub))?;
     }
@@ -700,10 +961,10 @@ pub fn set_data_dir(db: State<'_, Db>, app_handle: tauri::AppHandle, path: Strin
         }
     }
 
-    let guide = default_data_dir(&app_handle).join("pdf-manager.db");
+    let guide = default_data_dir(app_handle).join("pdf-manager.db");
     write_guide_settings(
         &guide,
-        Some(&path),
+        Some(path),
         Some(&source_dir.to_string_lossy()),
     )?;
 

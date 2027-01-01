@@ -11,6 +11,29 @@ use tracing::{debug, error, info, warn};
 use crate::services::ocr_service::RegionBox;
 use crate::services::text_postprocess::{detect_text_language, optimize_by_language};
 
+/// P2-1 A/B 开关：启用后索引阶段跳过“含中文的 jieba 整词”postings。
+///
+/// 查询侧对含中文 token 只使用单字/bigram，从不按整词 term 查询；但纯非中文
+/// jieba token 仍可能被查询侧作为精确 term 匹配（如英文单词），故必须保留。
+/// 默认关闭以保持 v7 行为；设置 `PDFM_SEARCH_AB_DROP_CN_WHOLE_WORDS=1` 后启用。
+/// 注意：减少 token 会改变 BM25 字段长度归一化，排序分数可能变化（命中集合不变），
+/// 必须在真实查询集上完成 A/B 后再决定是否默认启用并升级索引版本至 8。
+fn ab_drop_cn_whole_word_postings() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var("PDFM_SEARCH_AB_DROP_CN_WHOLE_WORDS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn should_index_jieba_token(token: &str, drop_cn_whole_words: bool) -> bool {
+    if !drop_cn_whole_words {
+        return true;
+    }
+    !token.chars().any(SearchService::is_chinese)
+}
+
 #[derive(Error, Debug)]
 pub enum SearchError {
     #[error("索引错误: {0}")]
@@ -313,9 +336,14 @@ impl SearchService {
         doc.add_u64(page_number_field, entry.page_number as u64);
         doc.add_text(filename_field, &entry.filename);
 
-        // 1) jieba 整词：保留词级匹配与打分
+        // 1) jieba 整词：保留词级匹配与打分。
+        // P2-1 A/B：可经环境变量跳过从未被查询的含中文整词 postings；
+        // 纯 ASCII/标点 token 仍保留，以维持英文/混合查询的精确词匹配。
+        let drop_cn_whole_words = ab_drop_cn_whole_word_postings();
         for token in &tokens {
-            doc.add_text(content_field, token);
+            if should_index_jieba_token(token, drop_cn_whole_words) {
+                doc.add_text(content_field, token);
+            }
         }
 
         // 2) 按连续段构建 n-gram（Q-1 中文子串搜索）：
@@ -429,6 +457,179 @@ impl SearchService {
         }
 
         Ok(())
+    }
+
+    /// 批量删除多个 PDF 的全部索引文档：单 writer + 单 commit + 单 reload。
+    ///
+    /// 仅按 `pdf_id` 删除（一次 delete_query/PDF），不重建文档，适合批量删除场景。
+    pub fn delete_pdfs(&mut self, pdf_ids: &[u64]) -> Result<(), SearchError> {
+        if pdf_ids.is_empty() {
+            return Ok(());
+        }
+        info!("批量删除PDF索引: count={}", pdf_ids.len());
+
+        let mut writer: tantivy::IndexWriter<TantivyDocument> = match self.index.writer(50_000_000) {
+            Ok(w) => w,
+            Err(e) => {
+                error!("创建索引写入器失败: {}", e);
+                return Err(SearchError::IndexError(e));
+            }
+        };
+
+        let pdf_id_field = self.schema.get_field("pdf_id").unwrap();
+        for pdf_id in pdf_ids {
+            let query = tantivy::query::TermQuery::new(
+                tantivy::Term::from_field_u64(pdf_id_field, *pdf_id),
+                IndexRecordOption::Basic,
+            );
+            if let Err(e) = writer.delete_query(Box::new(query)) {
+                error!("批量删除PDF索引失败: pdf_id={}, 错误: {}", pdf_id, e);
+                return Err(SearchError::IndexError(e));
+            }
+        }
+
+        match writer.commit() {
+            Ok(_) => info!("批量删除PDF索引提交成功: count={}", pdf_ids.len()),
+            Err(e) => {
+                error!("提交批量删除失败: {}", e);
+                return Err(SearchError::IndexError(e));
+            }
+        }
+        if let Err(e) = self.reader.reload() {
+            warn!("刷新索引reader失败: {}", e);
+        }
+        Ok(())
+    }
+
+    /// 批量重建多个 PDF 的索引文档：一次 writer/commit/reload。
+    ///
+    /// 语义等作用于每个 `delete_pdf_ids` 调用 `delete_pdf` 后再用 `entries` 走
+    /// `index_pages`（幂等覆盖）：先删掉这些 PDF 的全部旧文档，再写入新条目。
+    /// 移动文件夹时 folder_id 变化必须重建；批处理将 N 次 commit/reload 合并为 1 次。
+    pub fn reindex_pdfs(
+        &mut self,
+        delete_pdf_ids: &[u64],
+        entries: &[PageIndexEntry],
+    ) -> Result<(), SearchError> {
+        if delete_pdf_ids.is_empty() && entries.is_empty() {
+            return Ok(());
+        }
+        info!(
+            "批量重建PDF索引: delete_pdfs={}, pages={}",
+            delete_pdf_ids.len(),
+            entries.len()
+        );
+
+        let mut writer: tantivy::IndexWriter<TantivyDocument> = match self.index.writer(50_000_000) {
+            Ok(w) => w,
+            Err(e) => {
+                error!("创建索引写入器失败: {}", e);
+                return Err(SearchError::IndexError(e));
+            }
+        };
+
+        let pdf_id_field = self.schema.get_field("pdf_id").unwrap();
+        for pdf_id in delete_pdf_ids {
+            let query = tantivy::query::TermQuery::new(
+                tantivy::Term::from_field_u64(pdf_id_field, *pdf_id),
+                IndexRecordOption::Basic,
+            );
+            if let Err(e) = writer.delete_query(Box::new(query)) {
+                error!("批量重建前删除旧索引失败: pdf_id={}, 错误: {}", pdf_id, e);
+                return Err(SearchError::IndexError(e));
+            }
+        }
+        for entry in entries {
+            if let Err(e) = writer.add_document(self.build_document(entry)) {
+                error!("批量重建写入文档失败: page_id={}, {}", entry.page_id, e);
+                return Err(SearchError::IndexError(e));
+            }
+        }
+
+        match writer.commit() {
+            Ok(_) => info!(
+                "批量重建PDF索引提交成功: delete_pdfs={}, pages={}",
+                delete_pdf_ids.len(),
+                entries.len()
+            ),
+            Err(e) => {
+                error!("提交批量重建索引失败: {}", e);
+                return Err(SearchError::IndexError(e));
+            }
+        }
+        if let Err(e) = self.reader.reload() {
+            warn!("刷新索引reader失败: {}", e);
+        }
+        Ok(())
+    }
+
+    /// 流式写入页面条目：单个 IndexWriter 贯穿全程，每 `batch_size` 条 commit 一次，
+    /// 结束后统一 reload 一次；不把全部页读入内存，适合大库回填。
+    ///
+    /// `append_only = true` 仅用于空索引（无需逐页 delete_query）。
+    fn write_pages_streaming<I>(
+        &mut self,
+        entries: I,
+        append_only: bool,
+        batch_size: usize,
+    ) -> Result<usize, SearchError>
+    where
+        I: IntoIterator<Item = PageIndexEntry>,
+    {
+        let mut iter = entries.into_iter().peekable();
+        if iter.peek().is_none() {
+            return Ok(0);
+        }
+
+        let mut writer: tantivy::IndexWriter<TantivyDocument> = self.index.writer(50_000_000)?;
+        let page_id_field = if append_only {
+            None
+        } else {
+            Some(self.schema.get_field("page_id").unwrap())
+        };
+
+        let mut count = 0usize;
+        let mut pending_since_commit = 0usize;
+        for entry in iter {
+            if let Some(field) = page_id_field {
+                let query = tantivy::query::TermQuery::new(
+                    tantivy::Term::from_field_u64(field, entry.page_id),
+                    IndexRecordOption::Basic,
+                );
+                writer.delete_query(Box::new(query))?;
+            }
+            writer.add_document(self.build_document(&entry))?;
+            count += 1;
+            pending_since_commit += 1;
+            // 分批 commit：保持内存峰值有界，同时全程复用同一个 writer
+            if batch_size > 0 && pending_since_commit >= batch_size {
+                writer.commit()?;
+                pending_since_commit = 0;
+            }
+        }
+        if pending_since_commit > 0 {
+            writer.commit()?;
+        }
+        if let Err(e) = self.reader.reload() {
+            warn!("流式索引写入后刷新 reader 失败: {}", e);
+        }
+        Ok(count)
+    }
+
+    /// 空索引全新回填：纯追加（不逐页 delete_query），流式分批提交。
+    pub fn append_pages_streaming<I>(&mut self, entries: I) -> Result<usize, SearchError>
+    where
+        I: IntoIterator<Item = PageIndexEntry>,
+    {
+        self.write_pages_streaming(entries, true, 400)
+    }
+
+    /// 已有索引补齐：按 page_id 幂等覆盖 + 流式分批提交（单 writer）。
+    pub fn replace_pages_streaming<I>(&mut self, entries: I) -> Result<usize, SearchError>
+    where
+        I: IntoIterator<Item = PageIndexEntry>,
+    {
+        self.write_pages_streaming(entries, false, 400)
     }
 
     pub fn index_page(
@@ -1079,6 +1280,17 @@ mod tests {
         assert!(json.contains("\"x0\"") && json.contains("\"y1\""));
         let back: NormRect = serde_json::from_str(&json).unwrap();
         assert_eq!(back, r);
+    }
+
+    /// P2-1 A/B：仅跳过含中文的整词 token；英文/混合中的非中文整词与基线模式保留。
+    #[test]
+    fn test_ab_switch_skips_only_chinese_whole_word_tokens() {
+        assert!(!should_index_jieba_token("合同", true));
+        assert!(!should_index_jieba_token("第3章", true));
+        assert!(should_index_jieba_token("contract", true));
+        assert!(should_index_jieba_token("123", true));
+        assert!(should_index_jieba_token("合同", false));
+        assert!(should_index_jieba_token("contract", false));
     }
 
     /// replace_pages 幂等：同页重复回填不叠加文档数，且内容被覆盖为新值

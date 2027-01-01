@@ -3,8 +3,10 @@ use crate::services::native_text::{analyze_native_text, NativeTextMetrics};
 use crate::services::page_selector::VisualSignal;
 use image::DynamicImage;
 use pdfium_render::prelude::*;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::UNIX_EPOCH;
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
@@ -46,6 +48,109 @@ pub struct DocumentAnalysis {
     pub bookmarks: Vec<BookmarkInfo>,
 }
 
+/// P1-4：文档分析结果短期 LRU 缓存。
+///
+/// 导入探测（`include_visual=false`）与索引分析（`include_visual=true`）结果不同，
+/// 因此缓存键包含 `include_visual`；同一文件内容未变时重复探测/重建索引可命中，
+/// 避免再次打开 PDF 逐页提取原生文本。
+const ANALYSIS_CACHE_MAX_ENTRIES: usize = 6;
+const ANALYSIS_CACHE_MAX_CHARS: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnalysisCacheKey {
+    path: String,
+    modified_ns: u128,
+    size: u64,
+    include_visual: bool,
+}
+
+struct CachedAnalysis {
+    key: AnalysisCacheKey,
+    analysis: DocumentAnalysis,
+    weight: usize,
+}
+
+fn analysis_cache() -> &'static std::sync::Mutex<VecDeque<CachedAnalysis>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<VecDeque<CachedAnalysis>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(VecDeque::new()))
+}
+
+fn analysis_cache_key(pdf_path: &Path, include_visual: bool) -> AnalysisCacheKey {
+    let (modified_ns, size) = match std::fs::metadata(pdf_path) {
+        Ok(meta) => {
+            let modified_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (modified_ns, meta.len())
+        }
+        Err(_) => (0, 0),
+    };
+    AnalysisCacheKey {
+        path: pdf_path.to_string_lossy().to_string(),
+        modified_ns,
+        size,
+        include_visual,
+    }
+}
+
+fn analysis_weight(analysis: &DocumentAnalysis) -> usize {
+    let pages: usize = analysis
+        .pages
+        .iter()
+        .map(|p| {
+            p.text.len()
+                + p.label.as_ref().map(|l| l.len()).unwrap_or(0)
+                + std::mem::size_of::<NativePageAnalysis>()
+        })
+        .sum();
+    let bookmarks: usize = analysis
+        .bookmarks
+        .iter()
+        .map(|b| b.title.len() + std::mem::size_of::<BookmarkInfo>())
+        .sum();
+    pages + bookmarks + std::mem::size_of::<DocumentAnalysis>()
+}
+
+fn analysis_cache_get(key: &AnalysisCacheKey) -> Option<DocumentAnalysis> {
+    let mut cache = analysis_cache().lock().ok()?;
+    let pos = cache.iter().position(|entry| &entry.key == key)?;
+    let entry = cache.remove(pos)?;
+    let analysis = entry.analysis.clone();
+    cache.push_back(entry);
+    Some(analysis)
+}
+
+fn analysis_cache_put(key: AnalysisCacheKey, analysis: &DocumentAnalysis) {
+    let weight = analysis_weight(analysis);
+    if weight > ANALYSIS_CACHE_MAX_CHARS {
+        return;
+    }
+    let Ok(mut cache) = analysis_cache().lock() else {
+        return;
+    };
+    if let Some(pos) = cache.iter().position(|entry| entry.key == key) {
+        cache.remove(pos);
+    }
+    cache.push_back(CachedAnalysis {
+        key,
+        analysis: analysis.clone(),
+        weight,
+    });
+    loop {
+        let total_weight: usize = cache.iter().map(|entry| entry.weight).sum();
+        if cache.len() <= ANALYSIS_CACHE_MAX_ENTRIES && total_weight <= ANALYSIS_CACHE_MAX_CHARS {
+            break;
+        }
+        if cache.pop_front().is_none() {
+            break;
+        }
+    }
+}
+
 /// 发往唯一 pdfium worker 线程的请求。
 ///
 /// 原生文本/书签/视觉体检必须与渲染共用同一线程：pdfium 二次初始化会永久死锁。
@@ -59,6 +164,8 @@ enum PdfWorkerRequest {
     AnalyzeDocument {
         path: std::path::PathBuf,
         include_visual: bool,
+        /// P2-2：可选的持久化视觉信号缓存（页号 → 信号）；命中时免去 320px 渲染。
+        cached_visuals: Option<HashMap<u32, VisualSignal>>,
         reply: std::sync::mpsc::Sender<Result<DocumentAnalysis, PdfError>>,
     },
 }
@@ -283,6 +390,49 @@ impl PdfService {
         }
     }
 
+    /// P1-4：单次 pdfium 打开完成导入所需探测（页数 + PDF 类型）。
+    ///
+    /// 原导入流程先经 lopdf `get_metadata` 打开一次、再经 pdfium `detect_type`
+    /// 打开一次；这里复用 `analyze_document(include_visual=false)` 的结果，
+    /// 只打开一次。失败语义保持不变：pdfium 分析失败时假定扫描型，
+    /// 但仍用 lopdf 读取页数，lopdf 也失败才使导入失败。
+    pub fn probe_document(&self, pdf_path: &Path) -> Result<(PdfMetadata, PdfType), PdfError> {
+        debug!("探测PDF文档(pdfium 单次打开): {:?}", pdf_path);
+
+        match self.analyze_document(pdf_path, false) {
+            Ok(analysis) => {
+                let total = if analysis.page_count > 0 {
+                    analysis.page_count as usize
+                } else {
+                    analysis.pages.len()
+                };
+                let page_count = if analysis.page_count > 0 {
+                    analysis.page_count as i32
+                } else {
+                    analysis.pages.len() as i32
+                };
+                let usable = analysis.pages.iter().filter(|p| p.metrics.usable).count();
+                let pdf_type = classify_pdf_type(usable, total);
+                let file_size = std::fs::metadata(pdf_path)
+                    .map(|meta| meta.len() as i64)
+                    .unwrap_or(0);
+                debug!(
+                    "PDF探测完成: pages={}, size={}, type={:?} (原生可用页 {}/{})",
+                    page_count, file_size, pdf_type, usable, total
+                );
+                Ok((PdfMetadata { page_count, file_size }, pdf_type))
+            }
+            Err(e) => {
+                warn!(
+                    "pdfium 文档探测失败，回退 lopdf 读取页数并假定为扫描型: {:?}, 错误: {}",
+                    pdf_path, e
+                );
+                let metadata = self.get_metadata(pdf_path)?;
+                Ok((metadata, PdfType::Scanned))
+            }
+        }
+    }
+
     /// 提取 PDF 文本
     ///
     /// P0-8（2026-09-26 真实文件实测）：pdf-extract 0.7.12 对部分真实 PDF 的字体
@@ -458,6 +608,23 @@ impl PdfService {
         pdf_path: &Path,
         include_visual: bool,
     ) -> Result<DocumentAnalysis, PdfError> {
+        Self::analyze_document_inner(pdf_path, include_visual, None)
+    }
+
+    /// P2-2：索引流程专用——传入持久化视觉信号缓存，文件未变时跳过 320px 视觉体检。
+    pub fn analyze_document_with_visual_cache(
+        &self,
+        pdf_path: &Path,
+        cached_visuals: &HashMap<u32, VisualSignal>,
+    ) -> Result<DocumentAnalysis, PdfError> {
+        Self::analyze_document_inner(pdf_path, true, Some(cached_visuals.clone()))
+    }
+
+    fn analyze_document_inner(
+        pdf_path: &Path,
+        include_visual: bool,
+        cached_visuals: Option<HashMap<u32, VisualSignal>>,
+    ) -> Result<DocumentAnalysis, PdfError> {
         debug!("分析PDF文档: path={:?}, include_visual={}", pdf_path, include_visual);
 
         if render_stuck().load(Ordering::SeqCst) {
@@ -470,6 +637,15 @@ impl PdfService {
             )));
         }
 
+        let cache_key = analysis_cache_key(pdf_path, include_visual);
+        if let Some(cached) = analysis_cache_get(&cache_key) {
+            debug!(
+                "文档分析命中缓存: path={:?}, include_visual={}",
+                pdf_path, include_visual
+            );
+            return Ok(cached);
+        }
+
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let mut delivered = false;
         for attempt in 1..=2 {
@@ -478,6 +654,7 @@ impl PdfService {
                 .send(PdfWorkerRequest::AnalyzeDocument {
                     path: pdf_path.to_path_buf(),
                     include_visual,
+                    cached_visuals: cached_visuals.clone(),
                     reply: reply_tx.clone(),
                 })
                 .is_ok()
@@ -495,7 +672,11 @@ impl PdfService {
         }
 
         match reply_rx.recv_timeout(std::time::Duration::from_secs(ANALYZE_TIMEOUT_SECS)) {
-            Ok(result) => result,
+            Ok(Ok(analysis)) => {
+                analysis_cache_put(cache_key, &analysis);
+                Ok(analysis)
+            }
+            Ok(Err(e)) => Err(e),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 error!("文档分析超时({}s): path={:?}", ANALYZE_TIMEOUT_SECS, pdf_path);
                 mark_render_stuck(&format!(
@@ -592,10 +773,17 @@ impl PdfService {
                         PdfWorkerRequest::AnalyzeDocument {
                             path,
                             include_visual,
+                            cached_visuals,
                             reply,
                         } => {
                             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                || Self::analyze_on_worker_thread(&path, include_visual),
+                                || {
+                                    Self::analyze_on_worker_thread(
+                                        &path,
+                                        include_visual,
+                                        cached_visuals.as_ref(),
+                                    )
+                                },
                             ));
                             let result = match outcome {
                                 Ok(result) => result,
@@ -739,6 +927,7 @@ impl PdfService {
     fn analyze_on_worker_thread(
         pdf_path: &Path,
         include_visual: bool,
+        cached_visuals: Option<&HashMap<u32, VisualSignal>>,
     ) -> Result<DocumentAnalysis, PdfError> {
         if !pdf_path.exists() {
             return Err(PdfError::OpenError(format!(
@@ -746,13 +935,16 @@ impl PdfService {
                 pdf_path.display()
             )));
         }
-        Self::with_pdfium(|pdfium| Self::analyze_with_pdfium(pdfium, pdf_path, include_visual))?
+        Self::with_pdfium(|pdfium| {
+            Self::analyze_with_pdfium(pdfium, pdf_path, include_visual, cached_visuals)
+        })?
     }
 
     fn analyze_with_pdfium(
         pdfium: &Pdfium,
         pdf_path: &Path,
         include_visual: bool,
+        cached_visuals: Option<&HashMap<u32, VisualSignal>>,
     ) -> Result<DocumentAnalysis, PdfError> {
         let document = pdfium.load_pdf_from_file(pdf_path, None).map_err(|e| {
             error!("分析PDF失败: {:?}, 错误: {}", pdf_path, e);
@@ -792,8 +984,12 @@ impl PdfService {
             let metrics = analyze_native_text(&text);
 
             // 低分辨率视觉体检只对“无可用原生文本”的页做，避免数字版白白多渲染。
+            // P2-2：文件未变且持久化缓存命中该页时直接复用，免去重复渲染。
             let visual = if include_visual && !metrics.usable {
-                Self::measure_page_visual(&page, idx + 1)
+                match cached_visuals.and_then(|cache| cache.get(&(idx + 1))) {
+                    Some(cached) => *cached,
+                    None => Self::measure_page_visual(&page, idx + 1),
+                }
             } else {
                 VisualSignal::default()
             };

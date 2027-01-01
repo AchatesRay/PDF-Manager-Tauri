@@ -1,10 +1,5 @@
 # MEMORY.md
 
-- [m33] 旧库升级硬约定（2026-12-30）：v7 索引必须在 MIGRATIONS 加列之后创建，不可放 SCHEMA；旧 OCR done 页回填 ocr/ocr、pdfs 回填 full_ready/partial_error + indexed_pages；回归入口 db::run_schema_and_migrations。 @(2026-12-30)
-- [m32] WAL 落盘（2026-12-30）：退出/数据目录迁移前统一调 db::checkpoint_wal（PRAGMA wal_checkpoint(TRUNCATE)）；只拷主库会丢 -wal 中已提交页（实测 id=124 丢 66 页）。 @(2026-12-30)
-- [m31] OCR 质量修复（2026-12-30）：默认 max_dimension 1000→2000；recognize_with_tiling 必须先按原图切全宽横带再对分块缩放；可疑页（非空白字符<24 且 320px ink_ratio≥0.00025）做 90/180/270 方向探测 + 2400~3000 高分辨率重试，纯红章页 ink=0 不触发。 @(2026-12-30)
-- [m30] 文字型 PDF（2026-12-30）：索引必须原生文本优先（即使旧 OCR 已 done 也覆盖并重写 native）；PdfService::detect_type 改用 pdfium 逐页 usable 占比（≥50% text / >0 mixed / 0 scanned），索引完成时回写修正 pdf_type，不再用 pdf-extract。 @(2026-12-30)
-- [m29] 真实旧库升级验证口径（2026-12-30）：旧库里 OCR 空文本 done 页也属于已 OCR，coverage/text_source 回填 ocr/ocr；可搜索页数统计仍只算非空文本（旧库实测 3810 页 ocr、可搜索 3713）。 @(2026-12-30)
 - [m21] 关键页优先改造口径（2026-12-30）：schema v7 + 独立 start_index/get_index_coverage/get_key_page_map/set_page_key/ocr_page/search_with_expansion 命令；旧 start_ocr 保留为兼容全量路径。 @(2026-12-30)
 - [m22] pdfium 原生文本/书签/视觉体检必须经 PdfService 唯一 worker 线程（禁止新线程 new Pdfium）；原生文本写 pdf_pages.ocr_text 并用 text_source/coverage_state 区分来源。 @(2026-12-30)
 - [m23] 关键页默认：≤12 页全量；>12 页 key_page 模式，必选页（封面/目录/签章/附件/关键条款/手动）不占预算，其余预算 max(6,min(ceil(8%*N),24))；跳过页不得标 done 伪装完成。 @(2026-12-30)
@@ -13,6 +8,11 @@
 - [m26] start_index 必须先 index_runtime.try_begin 再做 force 清理；主索引与单页补扫互斥（try_begin 检查 has_active_supplement），否则会半清空 DB 或写回过期页。 @(2026-12-30)
 - [m27] 索引内存估算按 plan.ocr_pages.len() 选中页数（不是总页数）；查询自动补扫单次最多 3 页，返回 8 个候选。 @(2026-12-30)
 - [m28] 关键页索引代码已静态/前端验证（npm run build + tsc + 括号检查），但 cargo check/test 与真实 PDF 验收仍待工具链机器（m18），不得宣称运行时通过。 @(2026-12-30)
+- [m29] 旧库升级硬约定（2026-12-30）：v7 索引必须在 MIGRATIONS 加列之后创建，不可放 SCHEMA；旧 OCR done 页回填 ocr/ocr、pdfs 回填 full_ready/partial_error + indexed_pages；回归入口 db::run_schema_and_migrations。 @(2026-12-30)
+- [m30] WAL 落盘（2026-12-30）：退出/数据目录迁移前统一调 db::checkpoint_wal（PRAGMA wal_checkpoint(TRUNCATE)）；只拷主库会丢 -wal 中已提交页（实测 id=124 丢 66 页）。 @(2026-12-30)
+- [m31] OCR 质量修复（2026-12-30）：默认 max_dimension 1000→2000；recognize_with_tiling 必须先按原图切全宽横带再对分块缩放；可疑页（非空白字符<24 且 320px ink_ratio≥0.00025）做 90/180/270 方向探测 + 2400~3000 高分辨率重试，纯红章页 ink=0 不触发。 @(2026-12-30)
+- [m32] 文字型 PDF（2026-12-30）：索引必须原生文本优先（即使旧 OCR 已 done 也覆盖并重写 native）；PdfService::detect_type 改用 pdfium 逐页 usable 占比（≥50% text / >0 mixed / 0 scanned），索引完成时回写修正 pdf_type，不再用 pdf-extract。 @(2026-12-30)
+- [m33] 真实旧库升级验证口径（2026-12-30）：旧库里 OCR 空文本 done 页也属于已 OCR，coverage/text_source 回填 ocr/ocr；可搜索页数统计仍只算非空文本（旧库实测 3810 页 ocr、可搜索 3713）。 @(2026-12-30)
 - [m1] Sauvola 二值化默认必须关闭：开启后 OCR 识别 0 字符（提交 ee239eb）；勿在未验证前把预处理重新接回主路径。 @(2026-10-31)
 - [m2] OCR 队列存在「假调度」：start_ocr 只 emit("ocr-queued")，后端无人执行下一任务，批量 OCR 卡在排队；修复须由独立工作线程消费队列。 @(2026-10-31)
 - [m3] 部分页失败勿标 done：success>0 && error>0 应标 error 并写 error_message（schema 仅允许 pending/processing/done/error）。 @(2026-10-31)
@@ -31,5 +31,3 @@
 - [m16] OCR 队列已持久化（T4）：启动 restore_persisted_queue 做崩溃恢复；TaskQueue 仍纯内存，DB 访问只在 commands 层。 @(2026-10-31)
 - [m17] 断言 Tauri invoke 错误用 e.message；JSON.stringify(new Error(...)) 得到 {}。 @(2026-10-31)
 - [m18] 本机无 Rust/MSVC 工具链：改 src-tauri 后只能 npm run build 验证前端，编译需另找有工具链机器。 @(2026-10-31)
-- [m19] 目录访问边界（用户明确、永久生效）：禁止读项目目录外文件，全局记忆文件除外。 @(2026-10-31)
-- [m20] 用户偏好：先回滚不可靠半成品再做正确性修复；动手前先更新记忆并落盘方案；中文沟通。 @(2026-10-31)

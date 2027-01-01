@@ -202,6 +202,8 @@ pub fn run() {
 
             // 关键页优先索引：进程内防重入 + 协作式取消 + 补扫去重（Phase 1/2）
             app.manage(services::index_job::IndexRuntime::new());
+            // 全局索引调度器（P1-1）：有界并发队列，启动恢复与批量索引共用
+            app.manage(commands::index::IndexScheduler::new());
 
             // 重启恢复（Phase 1/3）：页级结果已落库，中断的索引任务自动续跑
             let interrupted_index_jobs = {
