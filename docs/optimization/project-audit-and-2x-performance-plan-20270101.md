@@ -401,6 +401,21 @@
 
 - 本机前端：`npx tsc --noEmit` 退出码 0；`npm run build` 退出码 0（67 modules，约 3.2s，`vite-plugin-svelte` 告警 0 条）。
 - 本机 Python sqlite3：已对候选查询执行 `EXPLAIN QUERY PLAN` 验证。
-- **Rust 侧全部改动尚未编译、未运行单测**（本机无 cargo/MSVC，见 AGENTS.md 与 `.qagent/MEMORY.md` m18）。需在工具链机器执行：先 `call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"`，再 `cargo check` 与 `cargo test --lib`。
-- 真实 PDF 性能基线 M1–M10 与桌面 12 步人工回归尚未执行；因此**不得宣称已达到 2x 或 Rust 已通过编译测试**。
-- 未 commit/push，未构建 exe 等发布产物。
+- **Rust 侧编译验证**：性能改造提交已由 GitHub Actions 成功构建（run `53114545064`），并下载构建产物完成本机实测；本机仍无 cargo/MSVC，因此未在本机运行 `cargo check` / `cargo test --lib`，单元测试状态不能由本报告替代。
+- **2027-01-01 补测更新**：真实 PDF 性能基线 M1–M10 与 12 步桌面回归已执行，详见 §9.3 与 `Output/perf-baseline-20270101/测试执行报告-2027-01-01.md`；结论为 12 步回归全部通过，但 M1–M10 **并未整体达到 2x**（4 项达标、5 项部分达标、1 项未达标）。
+- 原实现阶段未 commit/push；后续已完成提交推送（`e58311a`、`3d796af`）、CI 构建成功并替换本机 exe；按约定仍未发布 Release/tag。
+
+### 9.3 性能基线实测与 12 步桌面回归记录（2027-01-01 补测）
+
+- **执行范围**：旧版/新版可执行文件隔离运行，完成 M1–M10 全部基准与完整 12 步桌面回归（含迁移后重启与 SQLite 完整性校验）。
+- **桌面回归**：12 步 + 重启复核全部通过（`regression/results-12step.json`，16 张截图）；关键证据包括：
+  - 文件名/内容搜索列表过滤、内容搜索 2 文件 7 处匹配、OCR 预览坐标高亮与匹配导航（1/7→2/7→3/7→2/7）；
+  - 300 页扫描件快速连续翻页后稳定停在 6/300（旧响应未覆盖新页），缓存回看约 94ms；
+  - 批量移动 2 份（磁盘文件实际迁移）、批量删除 1 份 + 单文件删除 1 份（磁盘文件移除，确认框正确）；
+  - 设置页数据目录迁移 433ms、7 个进度事件、35 个文件，重启后生效于目标目录；目标库 `integrity_check=ok`，pdfs=3/folders=2/pdf_pages=4，孤儿行均为 0，索引版本 7。
+- **M1–M10 结论**：
+  - 达标（4）：M1（P50 16.79x/P95 10.49x）、M6（入队 P50 6.5ms、峰值 RSS -45.1%、取消立即生效）、M7（49.43x，Tantivy commit 200→1）、M10（单次 282.9x、1000 次 18.95x）。
+  - 部分达标（5）：M2（首屏热启动 34.30x、DOM 75240→571，但整页 DOM 未达字面 ≤80）；M3（P50 1.40x/P95 1.21x 未达 2x，payload 缩小 3.22x，UI 竞态保护通过）；M5（成功路径 27.90x，但 2 次中 1 次 Tantivy `os error 5` 致 `partial_error`）；M8（SQL P50 2.06x/P95 2.50x 且走覆盖索引，应用层约 6–9ms 未达 2x）；M9（UI 最大阻塞 1780.9→32.9ms、21 个进度事件，但吞吐 543.7→372.3MB/s 退化 31.5%）。
+  - 未达标（1）：M4（200 页扫描件固定 OCR 首索引 31332.7→44670.5ms，0.70x；200 页文字 PDF 仅 1.12x）。
+- **证据目录**：`Output/perf-baseline-20270101/`（`results-m1..m10.json`、`results-m4-check.json`、`results-m4-m5.json`、`regression/results-12step.json`、`regression/shots/`、完整报告 `测试执行报告-2027-01-01.md`；Output 被 `.gitignore` 忽略）。
+- **后续优先项**：定位 M4 扫描件首索引退化；复现并修复 M5 Tantivy 文件访问失败；评估 M9 迁移复制吞吐；继续 profile M8 应用层固定开销；如需字面满足 M2 DOM≤80 则精简页面节点。
