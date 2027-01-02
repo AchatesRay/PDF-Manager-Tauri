@@ -289,7 +289,9 @@ pub fn run() {
             commands::watermark::detect_watermarks,
             commands::watermark::remove_watermarks,
             commands::watermark::ignore_watermark,
+            commands::watermark::ignore_watermark_pdf,
             commands::watermark::unignore_watermark,
+            commands::watermark::unignore_watermark_pdf,
             commands::watermark::list_ignored_watermarks,
         ])
         .build(tauri::generate_context!())

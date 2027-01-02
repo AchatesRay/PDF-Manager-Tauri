@@ -8,7 +8,9 @@
 //!   并重建该 PDF 的 Tantivy 条目，避免继续搜索到已删除的水印文字。
 
 use crate::db::Db;
-use crate::models::watermark::{IgnoredWatermark, WatermarkRemovalResult, WatermarkReport};
+use crate::models::watermark::{
+    IgnoredWatermark, WatermarkRemovalResult, WatermarkReport, PDF_IGNORE_CANDIDATE_ID,
+};
 use crate::services::search_service::{PageIndexEntry, SearchService};
 use crate::services::watermark_service::{
     detect_watermarks as detect_watermarks_in_file, remove_watermarks_in_place,
@@ -36,15 +38,21 @@ fn detect_watermarks_blocking(
     pdf_id: i64,
 ) -> Result<WatermarkReport, String> {
     let db = app_handle.state::<Db>();
-    let (storage_path, filename, ignored_ids) = {
+    let (storage_path, filename, page_count, ignored_ids) = {
         let conn = db
             .lock()
             .map_err(|e| format!("数据库锁定失败: {}", e))?;
-        let (storage_path, filename) = conn
+        let (storage_path, filename, page_count) = conn
             .query_row(
-                "SELECT storage_path, filename FROM pdfs WHERE id = ?1",
+                "SELECT storage_path, filename, COALESCE(page_count, 0) FROM pdfs WHERE id = ?1",
                 params![pdf_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? as u32,
+                    ))
+                },
             )
             .map_err(|e| format!("PDF 不存在或读取失败 (id={}): {}", pdf_id, e))?;
         let mut ignored_ids: HashSet<String> = HashSet::new();
@@ -57,8 +65,20 @@ fn detect_watermarks_blocking(
                 }
             }
         }
-        (storage_path, filename, ignored_ids)
+        (storage_path, filename, page_count, ignored_ids)
     };
+
+    // 整个 PDF 已忽略：不再解析文件，直接返回空候选，扫描时自动跳过
+    if ignored_ids.contains(PDF_IGNORE_CANDIDATE_ID) {
+        return Ok(WatermarkReport {
+            pdf_id,
+            filename,
+            page_count,
+            candidates: Vec::new(),
+            ignored_count: 1,
+            notes: Vec::new(),
+        });
+    }
 
     let path = PathBuf::from(&storage_path);
     let analysis = detect_watermarks_in_file(&path)?;
@@ -395,6 +415,58 @@ pub fn ignore_watermark(
     Ok(())
 }
 
+/// 忽略整个 PDF：清除该 PDF 已有的候选忽略记录，只保留一条 kind='pdf' 哨兵记录。
+/// 以后扫描该 PDF 时直接跳过，不再提醒其中任何水印。
+#[tauri::command]
+pub fn ignore_watermark_pdf(
+    pdf_id: i64,
+    label: String,
+    db: tauri::State<'_, Db>,
+) -> Result<(), String> {
+    let mut conn = db
+        .lock()
+        .map_err(|e| format!("数据库锁定失败: {}", e))?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("开启忽略整个 PDF 事务失败: {}", e))?;
+    tx.execute(
+        "DELETE FROM ignored_watermarks WHERE pdf_id = ?1",
+        params![pdf_id],
+    )
+    .map_err(|e| format!("清理旧忽略记录失败: {}", e))?;
+    tx.execute(
+        "INSERT INTO ignored_watermarks (pdf_id, candidate_id, kind, label)
+         VALUES (?1, ?2, 'pdf', ?3)",
+        params![pdf_id, PDF_IGNORE_CANDIDATE_ID, label],
+    )
+    .map_err(|e| format!("保存整份 PDF 忽略记录失败: {}", e))?;
+    tx.commit()
+        .map_err(|e| format!("提交整份 PDF 忽略记录失败: {}", e))?;
+    info!(
+        "已忽略整个 PDF: pdf_id={}, label={}",
+        pdf_id, label
+    );
+    Ok(())
+}
+
+/// 取消整个 PDF 的忽略（恢复提醒）：同时清除该 PDF 的所有候选忽略记录。
+#[tauri::command]
+pub fn unignore_watermark_pdf(
+    pdf_id: i64,
+    db: tauri::State<'_, Db>,
+) -> Result<(), String> {
+    let conn = db
+        .lock()
+        .map_err(|e| format!("数据库锁定失败: {}", e))?;
+    conn.execute(
+        "DELETE FROM ignored_watermarks WHERE pdf_id = ?1",
+        params![pdf_id],
+    )
+    .map_err(|e| format!("恢复整份 PDF 提醒失败: {}", e))?;
+    info!("已恢复整个 PDF 的水印提醒: pdf_id={}", pdf_id);
+    Ok(())
+}
+
 /// 取消忽略（恢复提醒）。
 #[tauri::command]
 pub fn unignore_watermark(
@@ -405,6 +477,14 @@ pub fn unignore_watermark(
     let conn = db
         .lock()
         .map_err(|e| format!("数据库锁定失败: {}", e))?;
+    if candidate_id == PDF_IGNORE_CANDIDATE_ID {
+        conn.execute(
+            "DELETE FROM ignored_watermarks WHERE pdf_id = ?1",
+            params![pdf_id],
+        )
+        .map_err(|e| format!("恢复提醒失败: {}", e))?;
+        return Ok(());
+    }
     conn.execute(
         "DELETE FROM ignored_watermarks WHERE pdf_id = ?1 AND candidate_id = ?2",
         params![pdf_id, candidate_id],

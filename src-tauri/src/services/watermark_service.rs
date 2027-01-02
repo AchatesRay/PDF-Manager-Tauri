@@ -107,6 +107,35 @@ fn load_pdf(path: &Path) -> Result<Document, String> {
     Ok(doc)
 }
 
+/// 把重写后的文档保存到临时文件。
+///
+/// lopdf 保存时会原样保留旧 trailer 中的增量更新/交叉引用流字段，但 save
+/// 写出的是全量重写文件，旧偏移在新文件中已经失效；重新打开校验时 lopdf
+/// 会沿旧 /Prev 读到错误位置并报 Invalid file trailer。这里在保存前清掉
+/// 旧文件的增量引用与 xref 流参数，由 lopdf 按新文件重建 /Size、/Type、/W 等。
+fn save_rewritten_pdf(doc: &mut Document, path: &Path) -> Result<(), String> {
+    let stale_keys: [&[u8]; 8] = [
+        b"Prev",
+        b"XRefStm",
+        b"DecodeParms",
+        b"Filter",
+        b"W",
+        b"Index",
+        b"Length",
+        b"Type",
+    ];
+    for key in stale_keys {
+        doc.trailer.remove(key);
+    }
+    let file = doc
+        .save(path)
+        .map_err(|e| format!("写入临时 PDF 失败: {}", e))?;
+    file.sync_all()
+        .map_err(|e| format!("写入临时 PDF 失败（落盘失败）: {}", e))?;
+    drop(file);
+    Ok(())
+}
+
 fn remove_watermarks_in_place_inner(
     path: &Path,
     candidate_ids: &[String],
@@ -138,9 +167,9 @@ fn remove_watermarks_in_place_inner(
         Uuid::new_v4()
     ));
 
-    if let Err(e) = doc.save(&tmp_path) {
+    if let Err(e) = save_rewritten_pdf(&mut doc, &tmp_path) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("写入临时 PDF 失败: {}", e));
+        return Err(e);
     }
 
     // 校验 1：页数一致
@@ -328,6 +357,8 @@ struct XObjMeta {
 
 struct ParsedResources<'a> {
     font_encodings: HashMap<Vec<u8>, Encoding<'a>>,
+    /// 字体 /Encoding 名称（如 UniGB-UTF16-H），用于 lopdf 未覆盖的 CJK 编码解码
+    font_encoding_names: HashMap<Vec<u8>, String>,
     ext_alpha: HashMap<Vec<u8>, f32>,
     xobjects: HashMap<Vec<u8>, XObjMeta>,
     ocg_names: HashMap<Vec<u8>, String>,
@@ -338,6 +369,7 @@ impl<'a> ParsedResources<'a> {
     fn empty() -> Self {
         Self {
             font_encodings: HashMap::new(),
+            font_encoding_names: HashMap::new(),
             ext_alpha: HashMap::new(),
             xobjects: HashMap::new(),
             ocg_names: HashMap::new(),
@@ -789,14 +821,49 @@ fn fallback_decode_bytes(bytes: &[u8]) -> String {
     hex
 }
 
+fn is_utf16_cjk_encoding_name(name: &str) -> bool {
+    // PDF 中常见 /UniGB-UTF16-H、/UniGB-UCS2-H、/UniCNS-UTF16-H 等编码；
+    // lopdf 0.34 未覆盖 UniGB-UTF16-H，会把字节解码失败退回十六进制串。
+    let lower = name.to_ascii_lowercase().replace('\u{2212}', "-");
+    lower.contains("utf16") || lower.contains("utf-16") || lower.contains("ucs2") || lower.contains("ucs-2")
+}
+
+fn decode_utf16be_without_bom(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 2 || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .collect();
+    let mut s = String::from_utf16(&units).ok()?;
+    if s.starts_with('\u{FEFF}') {
+        s.remove(0);
+    }
+    if s.is_empty()
+        || s.chars()
+            .any(|c| c == '\u{FFFD}' || (c.is_control() && !c.is_whitespace()))
+    {
+        return None;
+    }
+    Some(s)
+}
+
 fn decode_show_bytes(
     bytes: &[u8],
     font_name: &[u8],
     resources: &ParsedResources<'_>,
 ) -> String {
+    if let Some(enc_name) = resources.font_encoding_names.get(font_name) {
+        if is_utf16_cjk_encoding_name(enc_name) {
+            if let Some(s) = decode_utf16be_without_bom(bytes) {
+                return s;
+            }
+        }
+    }
     if let Some(enc) = resources.font_encodings.get(font_name) {
         if let Ok(s) = Document::decode_text(enc, bytes) {
-            if !s.is_empty() {
+            if !s.is_empty() && !s.contains('\u{FFFD}') {
                 return s;
             }
         }
@@ -914,14 +981,22 @@ fn build_resources<'a>(
         if let Ok(fonts_obj) = dict.get(b"Font") {
             if let Some(fonts) = resolve_dict(doc, fonts_obj) {
                 for (name, val) in fonts.iter() {
-                    if res.font_encodings.contains_key(name.as_slice()) {
+                    if res.font_encoding_names.contains_key(name.as_slice()) {
                         continue;
                     }
                     if let Some(font_dict) = resolve_dict(doc, val) {
                         if !font_dict.type_is(b"Font") {
                             continue;
                         }
-                        if let Ok(encoding) = font_dict.get_font_encoding(doc) {
+                        let enc_name = font_dict
+                            .get(b"Encoding")
+                            .ok()
+                            .and_then(|o| o.as_name_str().ok())
+                            .map(|s| s.to_string())
+                            .unwrap_or_default();
+                        let encoding = font_dict.get_font_encoding(doc).ok();
+                        res.font_encoding_names.insert(name.clone(), enc_name);
+                        if let Some(encoding) = encoding {
                             res.font_encodings.insert(name.clone(), encoding);
                         }
                     }
@@ -1518,15 +1593,32 @@ fn parse_operations<'a>(
             "EMC" => {
                 if let Some(frame_opt) = mark_stack.pop() {
                     if let Some(frame) = frame_opt {
-                        let mut texts: Vec<String> = Vec::new();
+                        // 水印文字可能直接写在页面内容流，也可能封装在 Form XObject
+                        // （如 /Artifact ... BDC q ... /Fm0 Do Q EMC）内部；两者都要收集。
+                        // 按操作序号排序，保证多段文字顺序与内容流一致。
+                        let mut pieces: Vec<(usize, String)> = Vec::new();
                         for t in &out.text_objects {
                             if t.start >= frame.start
                                 && t.end <= idx
                                 && !t.text.trim().is_empty()
                             {
-                                texts.push(t.text.trim().to_string());
+                                pieces.push((t.start, t.text.trim().to_string()));
                             }
                         }
+                        for d in &out.xobject_draws {
+                            if d.op_index >= frame.start && d.op_index <= idx {
+                                if let Some(form) = &d.form {
+                                    for t in &form.text_objects {
+                                        if !t.text.trim().is_empty() {
+                                            pieces.push((d.op_index, t.text.trim().to_string()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        pieces.sort_by_key(|(op_idx, _)| *op_idx);
+                        let texts: Vec<String> =
+                            pieces.into_iter().map(|(_, text)| text).collect();
                         let combined = texts.join(" ");
                         let norm = normalize_text(&combined);
                         let candidate_id =
@@ -1843,6 +1935,7 @@ struct ArtifactAccum {
     tag: String,
     pages: BTreeSet<u32>,
     occurrences: u32,
+    has_text: bool,
 }
 
 struct XObjAccum {
@@ -2024,6 +2117,7 @@ fn build_candidates(page_datas: &[PageData], page_count: u32) -> Vec<WatermarkCa
     let mut artifact_groups: HashMap<String, ArtifactAccum> = HashMap::new();
     for page in page_datas {
         for a in &page.parse.artifact_blocks {
+            let has_text = !a.text.trim().is_empty();
             let entry = artifact_groups
                 .entry(a.candidate_id.clone())
                 .or_insert_with(|| ArtifactAccum {
@@ -2031,10 +2125,14 @@ fn build_candidates(page_datas: &[PageData], page_count: u32) -> Vec<WatermarkCa
                     tag: a.tag.clone(),
                     pages: BTreeSet::new(),
                     occurrences: 0,
+                    has_text,
                 });
+            if has_text {
+                entry.has_text = true;
+            }
             if entry.display.trim().is_empty() || entry.display == "水印图层" {
-                if !a.text.trim().is_empty() {
-                    entry.display = a.text.clone();
+                if has_text {
+                    entry.display = preview_text(&a.text);
                 } else if !a.label.trim().is_empty() {
                     entry.display = a.label.clone();
                 }
@@ -2055,11 +2153,19 @@ fn build_candidates(page_datas: &[PageData], page_count: u32) -> Vec<WatermarkCa
         } else {
             g.tag.clone()
         };
+        let detail = if g.has_text {
+            format!("水印文字（{} 图层）· 覆盖 {}/{} 页", tag_desc, pages_n, page_count)
+        } else {
+            format!(
+                "未提取到文字（{} 图层，可能为图形水印）· 覆盖 {}/{} 页",
+                tag_desc, pages_n, page_count
+            )
+        };
         candidates.push(WatermarkCandidate {
             id,
             kind: "artifact".to_string(),
             label,
-            detail: format!("水印标记内容（{}）· 覆盖 {}/{} 页", tag_desc, pages_n, page_count),
+            detail,
             pages: g.pages.into_iter().collect(),
             occurrences: g.occurrences,
             confidence: 0.99,
@@ -2943,6 +3049,157 @@ mod tests {
 
         let after = detect_watermarks(&temp.0).expect("detect after");
         assert!(after.candidates.iter().all(|c| c.id != id));
+    }
+
+    #[test]
+    fn artifact_watermark_shows_text_inside_form_xobject() {
+        // 复现真实合同水印：/Artifact <</Subtype /Watermark>> BDC ... /Fm0 Do EMC，
+        // 水印文字在 Form XObject 内，字体编码为 UniGB-UTF16-H。
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(Object::Dictionary(dict(vec![
+            ("Type", obj_name("Font")),
+            ("Subtype", obj_name("Type0")),
+            ("BaseFont", obj_name("SimSun")),
+            ("Encoding", obj_name("UniGB-UTF16-H")),
+        ])));
+
+        let text = "仅供测试使用";
+        let encoded: Vec<u8> = text
+            .encode_utf16()
+            .flat_map(|unit| unit.to_be_bytes())
+            .collect();
+        let form_ops = vec![
+            op("BT", vec![]),
+            op(
+                "Tf",
+                vec![obj_name("SimSun"), obj_real(24.0)],
+            ),
+            op(
+                "Tj",
+                vec![Object::String(encoded, StringFormat::Hexadecimal)],
+            ),
+            op("ET", vec![]),
+        ];
+        let mut form_font_map = Dictionary::new();
+        form_font_map.set("SimSun".as_bytes().to_vec(), Object::Reference(font_id));
+        let form_id = doc.add_object(Object::Stream(Stream::new(
+            dict(vec![
+                ("Type", obj_name("XObject")),
+                ("Subtype", obj_name("Form")),
+                (
+                    "BBox",
+                    Object::Array(vec![obj_int(0), obj_int(-24), obj_int(600), obj_int(8)]),
+                ),
+                (
+                    "Resources",
+                    Object::Dictionary(dict(vec![("Font", Object::Dictionary(form_font_map))])),
+                ),
+            ]),
+            content_ops(form_ops),
+        )));
+
+        let mut xobj_map = Dictionary::new();
+        xobj_map.set("Fm0".as_bytes().to_vec(), Object::Reference(form_id));
+        let resources_id = doc.add_object(Object::Dictionary(dict(vec![(
+            "XObject",
+            Object::Dictionary(xobj_map),
+        )])));
+        let page_ops = vec![
+            op(
+                "BDC",
+                vec![
+                    obj_name("Artifact"),
+                    Object::Dictionary(dict(vec![("Subtype", obj_name("Watermark"))])),
+                ],
+            ),
+            op("q", vec![]),
+            op("Do", vec![obj_name("Fm0")]),
+            op("Q", vec![]),
+            op("EMC", vec![]),
+        ];
+        let page_id = add_page(&mut doc, pages_id, resources_id, page_ops, None);
+        finish_doc(&mut doc, pages_id, vec![page_id]);
+        let temp = save_temp(&mut doc, "artifact-form");
+
+        let analysis = detect_watermarks(&temp.0).expect("detect");
+        let candidate = analysis
+            .candidates
+            .iter()
+            .find(|c| c.kind == "artifact")
+            .expect("artifact watermark candidate");
+        assert!(
+            candidate.label.contains(text),
+            "label should show decoded watermark text, got: {}",
+            candidate.label
+        );
+        assert!(
+            candidate.detail.contains("水印文字"),
+            "detail should describe extracted text, got: {}",
+            candidate.detail
+        );
+        let id = candidate.id.clone();
+
+        let outcome = remove_watermarks_in_place(&temp.0, &[id.clone()]).expect("remove");
+        assert_eq!(outcome.removed_candidates, 1);
+
+        let reloaded = Document::load(&temp.0).expect("reload after removal");
+        let reloaded_page = *reloaded.get_pages().get(&1).expect("page 1");
+        assert!(!page_has_do_operator(&reloaded, reloaded_page, "Fm0"));
+
+        let after = detect_watermarks(&temp.0).expect("detect after");
+        assert!(after.candidates.iter().all(|c| c.id != id));
+    }
+
+    #[test]
+    fn save_rewritten_pdf_clears_stale_incremental_trailer() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(Object::Dictionary(dict(vec![
+            ("Type", obj_name("Font")),
+            ("Subtype", obj_name("Type1")),
+            ("BaseFont", obj_name("Helvetica")),
+            ("Encoding", obj_name("WinAnsiEncoding")),
+        ])));
+        let resources_id = make_resource_dict(&mut doc, font_id, vec![]);
+        let page_id = add_page(&mut doc, pages_id, resources_id, body_ops("KEEP ME"), None);
+        finish_doc(&mut doc, pages_id, vec![page_id]);
+
+        // 模拟增量更新文件 trailer 中残留的旧偏移与 xref 流参数
+        doc.trailer.set(b"Prev".to_vec(), obj_int(123456));
+        doc.trailer.set(b"XRefStm".to_vec(), obj_int(654321));
+        doc.trailer.set(
+            b"DecodeParms".to_vec(),
+            Object::Dictionary(dict(vec![("Predictor", obj_int(12))])),
+        );
+
+        let suffix = Uuid::new_v4();
+        let raw_path = std::env::temp_dir().join(format!(
+            "pdf-manager-watermark-test-raw-prev-{}.pdf",
+            suffix
+        ));
+        let clean_path = std::env::temp_dir().join(format!(
+            "pdf-manager-watermark-test-clean-prev-{}.pdf",
+            suffix
+        ));
+
+        // 保留旧字段直接保存会复现线上失败
+        let raw_file = doc.save(&raw_path).expect("raw save");
+        drop(raw_file);
+        assert!(
+            Document::load(&raw_path).is_err(),
+            "stale /Prev should make saved PDF unreadable"
+        );
+
+        save_rewritten_pdf(&mut doc, &clean_path).expect("sanitized save");
+        let reloaded = Document::load(&clean_path).expect("reload sanitized PDF");
+        assert_eq!(reloaded.get_pages().len(), 1);
+        assert!(reloaded.trailer.get(b"Prev").is_err());
+        assert!(reloaded.trailer.get(b"XRefStm").is_err());
+        assert!(reloaded.trailer.get(b"DecodeParms").is_err());
+
+        let _ = std::fs::remove_file(&raw_path);
+        let _ = std::fs::remove_file(&clean_path);
     }
 
     #[test]

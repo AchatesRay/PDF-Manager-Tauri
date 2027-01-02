@@ -5,10 +5,12 @@
     getFolders,
     getPdfList,
     ignoreWatermark,
+    ignoreWatermarkPdf,
     listIgnoredWatermarks,
     removeWatermarks,
     renderPdfPage,
     unignoreWatermark,
+    unignoreWatermarkPdf,
   } from '../api';
   import type {
     Folder,
@@ -72,6 +74,7 @@
   let ignoredOpen = false;
   let restoringKey = '';
   let ignoringIds: Record<string, boolean> = {};
+  let ignoringPdfIds: Record<number, boolean> = {};
 
   // ===== PDF 页面预览 =====
   let previewPdfId: number | null = null;
@@ -106,6 +109,14 @@
 
   function candidateKey(pdfId: number, candidateId: string): string {
     return `${pdfId}:${candidateId}`;
+  }
+
+  function isPdfIgnoreItem(item: IgnoredWatermark): boolean {
+    return item.kind === 'pdf' || item.candidate_id === '__pdf__';
+  }
+
+  function ignoredItemKey(item: IgnoredWatermark): string {
+    return isPdfIgnoreItem(item) ? `pdf:${item.pdf_id}` : candidateKey(item.pdf_id, item.candidate_id);
   }
 
   // ===== 预览缓存与渲染 =====
@@ -263,17 +274,48 @@
     }
   }
 
+  async function ignorePdf(row: FileRow) {
+    if (processing || row.processing || scanning || ignoringPdfIds[row.pdfId]) return;
+    ignoringPdfIds = { ...ignoringPdfIds, [row.pdfId]: true };
+    try {
+      const label = `整个 PDF（原 ${row.candidates.length} 个候选水印）`;
+      await ignoreWatermarkPdf(row.pdfId, label);
+      rows = rows.filter((r) => r.pdfId !== row.pdfId);
+      if (previewPdfId === row.pdfId) {
+        resetPreview();
+      }
+      await loadIgnored();
+      bannerKind = 'info';
+      banner = `已忽略整个 PDF「${row.filename}」：以后扫描不再提醒，可在摘要栏「已忽略 ${ignoredList.length}」中恢复。`;
+    } catch (e) {
+      bannerKind = 'error';
+      banner = '忽略整个 PDF 失败：' + errText(e);
+    } finally {
+      const next = { ...ignoringPdfIds };
+      delete next[row.pdfId];
+      ignoringPdfIds = next;
+    }
+  }
+
   async function restoreIgnored(item: IgnoredWatermark) {
-    const key = candidateKey(item.pdf_id, item.candidate_id);
+    const key = ignoredItemKey(item);
     if (restoringKey) return;
     restoringKey = key;
+    const wholePdf = isPdfIgnoreItem(item);
     try {
-      await unignoreWatermark(item.pdf_id, item.candidate_id);
-      ignoredList = ignoredList.filter(
-        (x) => !(x.pdf_id === item.pdf_id && x.candidate_id === item.candidate_id)
-      );
+      if (wholePdf) {
+        await unignoreWatermarkPdf(item.pdf_id);
+        ignoredList = ignoredList.filter((x) => x.pdf_id !== item.pdf_id);
+      } else {
+        await unignoreWatermark(item.pdf_id, item.candidate_id);
+        ignoredList = ignoredList.filter(
+          (x) => !(x.pdf_id === item.pdf_id && x.candidate_id === item.candidate_id)
+        );
+      }
       bannerKind = 'info';
-      banner = `已恢复「${item.label || kindLabel(item.kind)}」的提醒，重新扫描时会再次列出。`;
+      banner = wholePdf
+        ? `已恢复整个 PDF「${item.filename || `PDF #${item.pdf_id}`}」的水印提醒，重新扫描时会再次列出。`
+        : `已恢复「${item.label || kindLabel(item.kind)}」的提醒，重新扫描时会再次列出。`;
       if (scanDone && !scanning) {
         await recheckPdfAfterRestore(item.pdf_id);
       }
@@ -352,6 +394,8 @@
         return '窗体水印';
       case 'image':
         return '图片水印';
+      case 'pdf':
+        return '整个 PDF';
       default:
         return '水印';
     }
@@ -749,7 +793,7 @@
       <span class="chip">候选水印 <b>{totalCandidates}</b></span>
       <span class="chip">已选 <b>{selectedCandidateCount}</b></span>
       {#if ignoredList.length > 0}
-        <button class="chip link" on:click={openIgnoredModal} disabled={processing} title="查看并恢复已忽略的水印">
+        <button class="chip link" on:click={openIgnoredModal} disabled={processing} title="查看并恢复已忽略的水印 / 整个 PDF">
           已忽略 <b>{ignoredList.length}</b>
         </button>
       {/if}
@@ -841,6 +885,12 @@
               disabled={processing || row.processing || row.candidates.length === 0}
               title="预览首个候选水印所在页面"
             >预览</button>
+            <button
+              class="btn tiny ghost"
+              on:click={() => ignorePdf(row)}
+              disabled={scanning || processing || row.processing || !!ignoringPdfIds[row.pdfId]}
+              title="忽略整个 PDF 的全部水印，以后扫描不再提醒（可在已忽略中恢复）"
+            >{ignoringPdfIds[row.pdfId] ? '忽略中…' : '忽略此 PDF'}</button>
             <button
               class="btn tiny"
               on:click={() => rescanRow(row)}
@@ -1037,7 +1087,7 @@
       <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="ignored-title">
         <h2 id="ignored-title">已忽略的水印</h2>
         <p class="modal-lead">
-          以下水印已设为不再提醒。点击「恢复提醒」后，下次扫描该 PDF 时会再次列出。
+          以下水印或整个 PDF 已设为不再提醒。点击「恢复提醒」后，下次扫描该 PDF 时会再次列出。
         </p>
         <div class="ignored-list">
           {#if ignoredList.length === 0}
@@ -1048,15 +1098,15 @@
                 <div class="ignored-main">
                   <div class="ignored-file" title={item.filename}>{item.filename || `PDF #${item.pdf_id}`}</div>
                   <div class="ignored-cand">
-                    <span class="kind-badge">{kindLabel(item.kind)}</span>
-                    <span class="ignored-label" title={item.label}>{item.label || '未命名水印'}</span>
+                    <span class="kind-badge">{isPdfIgnoreItem(item) ? '整个 PDF' : kindLabel(item.kind)}</span>
+                    <span class="ignored-label" title={item.label}>{isPdfIgnoreItem(item) ? (item.label || '该 PDF 的全部水印') : (item.label || '未命名水印')}</span>
                   </div>
                 </div>
                 <button
                   class="btn tiny"
                   on:click={() => restoreIgnored(item)}
                   disabled={!!restoringKey}
-                >{restoringKey === candidateKey(item.pdf_id, item.candidate_id) ? '恢复中…' : '恢复提醒'}</button>
+                >{restoringKey === ignoredItemKey(item) ? '恢复中…' : '恢复提醒'}</button>
               </div>
             {/each}
           {/if}

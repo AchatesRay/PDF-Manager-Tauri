@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+/// 「忽略整个 PDF」在 ignored_watermarks 表中的候选 ID 哨兵值。
+/// kind 固定为 `pdf`；一个 PDF 只有这一条记录，恢复时连同该 PDF 的候选忽略记录一起清除。
+pub const PDF_IGNORE_CANDIDATE_ID: &str = "__pdf__";
+
 /// 一处可确认删除的水印候选（同一候选可能跨多页出现多次）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatermarkCandidate {

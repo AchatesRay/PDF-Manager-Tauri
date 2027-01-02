@@ -542,6 +542,16 @@ export async function unignoreWatermark(pdfId: number, candidateId: string): Pro
   return invoke('unignore_watermark', { pdfId, candidateId });
 }
 
+/** 忽略整个 PDF：以后扫描跳过该文件，不再提醒其中的任何水印 */
+export async function ignoreWatermarkPdf(pdfId: number, label: string): Promise<void> {
+  return invoke('ignore_watermark_pdf', { pdfId, label });
+}
+
+/** 恢复整个 PDF 的水印提醒（同时清除该 PDF 的候选忽略记录） */
+export async function unignoreWatermarkPdf(pdfId: number): Promise<void> {
+  return invoke('unignore_watermark_pdf', { pdfId });
+}
+
 export async function listIgnoredWatermarks(): Promise<IgnoredWatermark[]> {
   return invoke('list_ignored_watermarks');
 }
