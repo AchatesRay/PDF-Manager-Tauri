@@ -10,7 +10,8 @@
   - 后端 `src-tauri/src/commands/folder.rs`：新增 `get_folder_delete_info` 预览；`delete_folder(id, confirmed)` 递归删除子树，非空目录后端兜底确认；物理目录及目录外 PDF 移入系统回收站（新增 `src-tauri/src/services/recycle_bin.rs`，`SHFileOperationW` + 本地固定磁盘校验）；单事务清理 PDF 关联表、搜索索引、缩略图。
   - 前端 `src/lib/api/index.ts`、`src/lib/components/FolderTree.svelte`：空目录直接删除；有文件/多级子目录时弹确认框（显示文件数、子文件夹数、最大层数）；删除后刷新 folders/pdfList 并清理选中、搜索、预览缓存。
   - 方案 `docs/optimization/folder-delete-recycle-bin.md`；过程记录 `Output/目录删除回收站/progress.md`；备份 `Output/目录删除回收站/backup/`。
-- 已验证：`npx tsc --noEmit`、`npm run build` 通过（仅既有 WatermarkApp a11y 警告）；清理 SQL 已用 Python sqlite3 对照 `schema.rs` 验证；GitHub Actions CI run `53250576401` 全绿（`cargo test --lib` 含新增 6 个单测通过 + release exe 构建成功）。
+- 已验证：`npx tsc --noEmit`、`npm run build` 通过（仅既有 WatermarkApp a11y 警告）；清理 SQL 已用 Python sqlite3 对照 `schema.rs` 验证；GitHub Actions CI run `53251167617`（commit `00a34dc`）全绿（`cargo test --lib` 含新增 6 个单测通过 + release exe 构建成功）。
+- 已安装：新 exe 已替换到 `D:\Program Files\Pdf-manager`（SHA256 `5C3B17A77F0549044D909675778B9593289CAF03BEE1AE31E33BCAFEB6DF5F35`，版本 1.2.0，已启动 PID 19960）；旧文件备份在 `Output/目录删除回收站/backup/install-20270102-before-replace/`，安装元数据 `Output/目录删除回收站/install-meta.json`。
 
 ## 待办
 
