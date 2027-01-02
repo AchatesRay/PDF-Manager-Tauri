@@ -10,12 +10,11 @@
   - 后端 `src-tauri/src/commands/folder.rs`：新增 `get_folder_delete_info` 预览；`delete_folder(id, confirmed)` 递归删除子树，非空目录后端兜底确认；物理目录及目录外 PDF 移入系统回收站（新增 `src-tauri/src/services/recycle_bin.rs`，`SHFileOperationW` + 本地固定磁盘校验）；单事务清理 PDF 关联表、搜索索引、缩略图。
   - 前端 `src/lib/api/index.ts`、`src/lib/components/FolderTree.svelte`：空目录直接删除；有文件/多级子目录时弹确认框（显示文件数、子文件夹数、最大层数）；删除后刷新 folders/pdfList 并清理选中、搜索、预览缓存。
   - 方案 `docs/optimization/folder-delete-recycle-bin.md`；过程记录 `Output/目录删除回收站/progress.md`；备份 `Output/目录删除回收站/backup/`。
-- 已验证：`npx tsc --noEmit`、`npm run build` 通过（仅既有 WatermarkApp a11y 警告）；清理 SQL 已用 Python sqlite3 对照 `schema.rs` 验证；Rust 括号配平检查通过。
-- 未验证：本机无 cargo/rustc 与 VS BuildTools，`cargo check`、`cargo test --lib` 未运行；`folder.rs` 新增 6 个单测待工具链机器或 CI 执行。
+- 已验证：`npx tsc --noEmit`、`npm run build` 通过（仅既有 WatermarkApp a11y 警告）；清理 SQL 已用 Python sqlite3 对照 `schema.rs` 验证；GitHub Actions CI run `53250576401` 全绿（`cargo test --lib` 含新增 6 个单测通过 + release exe 构建成功）。
 
 ## 待办
 
-- [ ] 目录删除改造验收：在工具链机器或 CI 运行 `cargo check`、`cargo test --lib`；打包后实机验证空目录直删、非空确认文案（文件数/子目录数/层数）、确认后目录进入 Windows 回收站、取消不删除、文件被占用时失败且数据库记录保留。
+- [ ] 目录删除改造实机验收：安装新版后验证空目录直删、非空确认文案（文件数/子目录数/层数）、确认后目录进入 Windows 回收站、取消不删除、文件被占用时失败且数据库记录保留。
 - [ ] 水印实机验收（新版 PID 9676）：用 1 份带 `/Prev` 的增量 PDF 验证不再报 `Invalid file trailer` 且水印被删除、原页正文保留；确认 Artifact 水印卡片直接显示中文文字内容（含第 185 号 GBK 文件）；确认「忽略此 PDF」后重扫不再出现、重启保持、已忽略弹窗可恢复。
 - [ ] 旧已忽略记录兼容：历史版本按十六进制/图层名生成的候选 ID 与修复后新 ID 不一致，旧候选可能重新出现一次（label 变为实际文字），确认可接受或后续做迁移清理。
 - [ ] 关键页 L5/L6：正常桌面环境复测开发版窗口创建（WebView2 0x800700AA）；补齐 D1–D13 夹具与 36 条手工用例；定基准机器后测 8 项性能指标。

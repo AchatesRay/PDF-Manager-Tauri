@@ -64,7 +64,6 @@
 
 ## 验证
 
-- 后端单测：子树收集、PDF 子树收集、删除事务清理（全部关联表）、空/非空判定数据。
-- `cargo check`、`cargo test --lib`（先注入 MSVC 与 cargo PATH）。
-- `npx tsc --noEmit`、`npm run build`。
+- 后端单测：子树收集、PDF 子树收集、删除事务清理（全部关联表）、磁盘统计、路径冲突校验（共 6 个，位于 `commands/folder.rs`）。
+- `npx tsc --noEmit`、`npm run build` 本地通过；GitHub Actions CI run `53250576401` 通过 `cargo test --lib` 与 release 构建。
 - 实机验收（待用户）：空目录直接删；非空目录弹确认并显示数量/层级；确认后物理目录进入 Windows 回收站；取消不删除。
