@@ -66,8 +66,33 @@ export async function renameFolder(id: number, name: string, storagePath?: strin
   return invoke('rename_folder', { id, name, storagePath });
 }
 
-export async function deleteFolder(id: number): Promise<void> {
-  return invoke('delete_folder', { id });
+export interface FolderDeleteInfo {
+  folder_id: number;
+  folder_name: string;
+  /** 子树内已登记的 PDF 数量（含所有下级子目录） */
+  pdf_count: number;
+  /** 子树内子文件夹数量（含多级，不含自身） */
+  subfolder_count: number;
+  /** 子树内子文件夹最大嵌套深度（直接子文件夹为 1，无子文件夹为 0） */
+  max_depth: number;
+  /** 物理目录内文件数量（含未登记遗留文件） */
+  disk_file_count: number;
+  /** 物理目录内子目录数量（含多级） */
+  disk_subfolder_count: number;
+  /** 物理目录内子目录最大嵌套深度 */
+  disk_max_depth: number;
+  /** 是否存在任何文件或子文件夹（用于决定是否弹确认） */
+  has_content: boolean;
+}
+
+/** 删除文件夹前检查内容概览（仅读取，不修改数据） */
+export async function getFolderDeleteInfo(id: number): Promise<FolderDeleteInfo> {
+  return invoke('get_folder_delete_info', { id });
+}
+
+/** 删除文件夹：non-empty 需 confirmed=true；内容移入 Windows 系统回收站 */
+export async function deleteFolder(id: number, confirmed = false): Promise<void> {
+  return invoke('delete_folder', { id, confirmed });
 }
 
 // PDF APIs

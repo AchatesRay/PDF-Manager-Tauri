@@ -10,6 +10,7 @@ pub mod pdf_service;
 pub mod procurement_locator;
 pub mod procurement_roles;
 pub mod query_expander;
+pub mod recycle_bin;
 pub mod search_service;
 pub mod structure_builder;
 pub mod task_queue;

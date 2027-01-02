@@ -1,12 +1,23 @@
 <script lang="ts">
   import { open } from '@tauri-apps/plugin-dialog';
   import { safeConfirm } from '../dialog';
-  import { folders, selectedFolderId, isLoading, pdfList } from '../stores';
-  import { getFolders, createFolder, deleteFolder } from '../api';
+  import {
+    folders,
+    selectedFolderId,
+    isLoading,
+    pdfList,
+    selectedPdfId,
+    selectedPdfPath,
+    selectedPdfPageCount,
+    searchResults,
+    filenameSearchResults,
+    pageHighlight,
+  } from '../stores';
+  import { getFolders, getPdfList, createFolder, deleteFolder, getFolderDeleteInfo } from '../api';
   import { onMount, tick } from 'svelte';
   import FolderNode from './FolderNode.svelte';
   import { showSettings } from '../stores';
-  import type { Folder } from '../api';
+  import type { Folder, FolderDeleteInfo } from '../api';
   import { buildFolderIndex, computeFolderStats, computeAllPdfStats } from '../folderIndex';
 
   interface TreeNode extends Folder {
@@ -168,25 +179,72 @@
     }
   }
 
+  /** 删除目录后同步清理搜索/预览中已删 PDF 的缓存视图 */
+  function purgeDeletedPdfsFromViews(ids: number[]) {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    searchResults.update(rs => rs.filter(r => !idSet.has(r.pdf_id)));
+    filenameSearchResults.update(rs => rs.filter(r => !idSet.has(r.id)));
+    pageHighlight.update(h => (h && idSet.has(h.pdfId) ? null : h));
+    if ($selectedPdfId !== null && idSet.has($selectedPdfId)) {
+      selectedPdfId.set(null);
+      selectedPdfPath.set(null);
+      selectedPdfPageCount.set(0);
+    }
+  }
+
   async function handleDelete(id: number) {
     const folder = folderIndex.byId.get(id);
     const folderName = folder?.name || '此文件夹';
 
-    const confirmed = await safeConfirm(`确定要删除文件夹 "${folderName}" 吗？`, {
-      title: '确认删除',
-      kind: 'warning',
-    });
+    let info: FolderDeleteInfo;
+    try {
+      info = await getFolderDeleteInfo(id);
+    } catch (e) {
+      alert('检查目录内容失败: ' + e);
+      return;
+    }
 
-    if (confirmed) {
-      try {
-        await deleteFolder(id);
-        folders.set(await getFolders());
-        if ($selectedFolderId === id) {
-          selectedFolderId.set(null);
-        }
-      } catch (e) {
-        alert('删除失败: ' + e);
+    // 空目录直接删除；只要有文件或任意层级子目录，先列出数量与层数让用户确认
+    if (info.has_content) {
+      const fileCount = Math.max(info.pdf_count, info.disk_file_count);
+      const subfolderCount = Math.max(info.subfolder_count, info.disk_subfolder_count);
+      const depth = Math.max(info.max_depth, info.disk_max_depth);
+      const summary: string[] = [];
+      if (fileCount > 0) summary.push(`${fileCount} 个文件`);
+      if (subfolderCount > 0) summary.push(`${subfolderCount} 个子文件夹（最多 ${depth} 层）`);
+      const detail = summary.length > 0 ? summary.join('、') : '文件或子文件夹';
+      const confirmed = await safeConfirm(
+        `文件夹 "${info.folder_name || folderName}" 中包含 ${detail}。\n\n确认后，整个文件夹（含所有下级子文件夹和文件）将移入 Windows 系统回收站。\n应用内的目录、PDF 记录和检索索引会同步清理；如需恢复文件，可在系统回收站中还原后重新导入。`,
+        { title: '确认删除非空目录', kind: 'warning' }
+      );
+      if (!confirmed) return;
+    }
+
+    // 删除前记录被删子树与其中的 PDF，便于删除后同步清理前端选中/搜索/预览状态
+    const deletedSubtreeIds = folderIndex.getSubtreeIds(id);
+    const deletedPdfIds = $pdfList
+      .filter(p => p.folder_id != null && deletedSubtreeIds.has(p.folder_id))
+      .map(p => p.id);
+
+    try {
+      await deleteFolder(id, info.has_content);
+      folders.set(await getFolders());
+      pdfList.set(await getPdfList());
+      if ($selectedFolderId !== null && deletedSubtreeIds.has($selectedFolderId)) {
+        selectedFolderId.set(null);
       }
+      purgeDeletedPdfsFromViews(deletedPdfIds);
+      if (expandedFolders.size > 0) {
+        const next = new Set(expandedFolders);
+        let changed = false;
+        for (const sid of deletedSubtreeIds) {
+          if (next.delete(sid)) changed = true;
+        }
+        if (changed) expandedFolders = next;
+      }
+    } catch (e) {
+      alert('删除失败: ' + e);
     }
   }
 

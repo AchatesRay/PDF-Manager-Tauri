@@ -248,6 +248,7 @@ pub fn run() {
             commands::folder::get_folders,
             commands::folder::create_folder,
             commands::folder::rename_folder,
+            commands::folder::get_folder_delete_info,
             commands::folder::delete_folder,
             commands::pdf::add_pdf,
             commands::import::import_pdf_folder,
