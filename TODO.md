@@ -4,14 +4,21 @@
 
 ## 当前状态（2027-01-02）
 
-水印入口与交互改造已完成：移除原生「工具」菜单栏；主界面顶部「✓ 模型已就绪」右侧新增「水印处理」按钮（调用 `open_watermark_window` 打开/聚焦独立窗口）；水印窗口新增右侧 PDF 预览面板（复用 `render_pdf_page`，支持翻页、水印页跳转、点击放大）与候选「忽略」功能（`ignored_watermarks` 表 + `ignore_watermark` / `unignore_watermark` / `list_ignored_watermarks`，`detect_watermarks` 自动过滤，摘要栏「已忽略 N」可恢复）。方案见 `docs/optimization/watermark-entry-preview-ignore.md`；`npx tsc --noEmit` 与 `npm run build` 已通过。本机无 Rust/MSVC 工具链，后端待 CI `cargo test --lib` + release 构建与实机验收。
+水印入口、预览、忽略及本轮修复已完成并安装：
+- 入口与预览：无原生菜单栏，主界面「模型已就绪」旁「水印处理」按钮；水印窗右侧 PDF 预览（翻页/跳转/放大）。（方案 `docs/optimization/watermark-entry-preview-ignore.md`）
+- 2027-01-02 修复（commit `90d4878`，CI run `53243707290` success，已安装 PID 9676，exe SHA256 `C440A10C…BAD043`）：
+  1. 删除校验失败 `Invalid file trailer`：保存临时 PDF 前清理旧 trailer 的 `/Prev`、`/XRefStm`、`/DecodeParms`、`/Filter`、`/W`、`/Index`、`/Length`、`/Type`，由 lopdf 重建；新增单测复现旧保存不可读 + 清理后可读。
+  2. Artifact 水印文字：从 Artifact 块内 Form XObject 摘要提取文字；支持 UniGB-UTF16-H（UTF-16BE）与 GBK-EUC-H 等 CJK 编码；详情改为「水印文字（Artifact 图层）」。真实库 35 份 Artifact 水印均可提取文字（34 份 UTF-16，1 份 GBK）。
+  3. 整份 PDF 忽略：文件卡片「忽略此 PDF」→ `ignore_watermark_pdf`（`ignored_watermarks` 写 `candidate_id='__pdf__'`、`kind='pdf'`）；`detect_watermarks` 直接跳过；`unignore_watermark_pdf` 恢复并清候选记录；已忽略弹窗可恢复。
+- 方案 `docs/optimization/watermark-fix-trailer-and-label.md`，备份 `Output/水印删除失败与文字显示-20270102/backup/`；`npx tsc --noEmit`、`npm run build`、CI `cargo test --lib` + release 构建均通过。
+- 本机 CUA 截图接口当前离线（`broker timed out`），本轮界面与真实文件删除/忽略交互待用户实机确认。
 
 历史已验收：搜索列表过滤与批量管理（2027-01-01 12 步桌面回归通过）；性能基线 M1–M10 已记录（M4/M5/M8/M9 仍有遗留）。
 
 ## 待办
 
-- [ ] 水印入口/预览/忽略实机验收：安装 CI 新产物，确认无菜单栏、「模型已就绪」旁入口可打开窗口、预览翻页/放大正常、忽略后重扫不再出现且重启保持、已忽略可恢复、删除 PDF 后无孤儿忽略记录。
-- [ ] 水印处理后端回归：在有 Rust/MSVC 工具链的机器确认 `cargo check`、`cargo test --lib watermark` 通过；导入带文字/窗体/图片/批注水印的真实 PDF 走识别→预览→勾选→原地删除→复检流程。
+- [ ] 水印实机验收（新版 PID 9676）：用 1 份带 `/Prev` 的增量 PDF（如原库 47 份之一）验证不再报 `Invalid file trailer` 且水印被删除、原页正文保留；确认 Artifact 水印卡片直接显示中文文字内容（含第 185 号 GBK 文件）；确认「忽略此 PDF」后重扫不再出现、重启保持、已忽略弹窗可恢复。
+- [ ] 旧已忽略记录兼容：历史版本按十六进制/图层名生成的候选 ID 与修复后新 ID 不一致，旧候选可能重新出现一次（label 变为实际文字），确认可接受或后续做迁移清理。
 - [ ] 关键页 L5/L6：正常桌面环境复测开发版窗口创建（WebView2 0x800700AA）；补齐 D1–D13 夹具与 36 条手工用例；定基准机器后测 8 项性能指标。
 - [ ] 性能改造遗留项：排查 M4 扫描件首索引退化（0.70x）、M5 冷重索引偶发 Tantivy `os error 5`、M9 迁移吞吐退化、M8 应用层未达 2x。
 - [ ] 复核两处嫌疑：`ink_ratio/red_ratio` 为 0 是否为视觉信号提取缺陷；`native_text::collapse_spaces` 生产逻辑改动是否符合预期。
