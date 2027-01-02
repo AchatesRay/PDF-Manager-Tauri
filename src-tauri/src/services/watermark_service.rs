@@ -849,6 +849,39 @@ fn decode_utf16be_without_bom(bytes: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// 把 PDF 预定义 CJK 编码名（GBK-EUC-H / B5pc-H / 90ms-RKSJ-H 等）映射到 encoding_rs。
+fn legacy_cjk_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
+    let n = name.to_ascii_lowercase().replace('\u{2212}', "-");
+    if n.contains("gbk") || n.contains("gb2312") || n.contains("gb18030") || n.contains("gb-euc") || n.contains("gbpc-euc") {
+        Some(encoding_rs::GBK)
+    } else if n.contains("b5pc") || n.contains("eten") || n.contains("cns-euc") || n.contains("big5") {
+        Some(encoding_rs::BIG5)
+    } else if n.contains("rksj") || n.contains("shift_jis") || n.contains("shift-jis") {
+        Some(encoding_rs::SHIFT_JIS)
+    } else if n.contains("ksc") {
+        Some(encoding_rs::EUC_KR)
+    } else if n.starts_with("euc-") {
+        Some(encoding_rs::EUC_JP)
+    } else {
+        None
+    }
+}
+
+fn decode_legacy_cjk_font_bytes(enc_name: &str, bytes: &[u8]) -> Option<String> {
+    let encoding = legacy_cjk_encoding(enc_name)?;
+    let (decoded, _, had_errors) = encoding.decode(bytes);
+    if had_errors || decoded.is_empty() {
+        return None;
+    }
+    let s = decoded.into_owned();
+    if s.chars()
+        .any(|c| c == '\u{FFFD}' || (c.is_control() && !c.is_whitespace()))
+    {
+        return None;
+    }
+    Some(s)
+}
+
 fn decode_show_bytes(
     bytes: &[u8],
     font_name: &[u8],
@@ -859,6 +892,9 @@ fn decode_show_bytes(
             if let Some(s) = decode_utf16be_without_bom(bytes) {
                 return s;
             }
+        }
+        if let Some(s) = decode_legacy_cjk_font_bytes(enc_name, bytes) {
+            return s;
         }
     }
     if let Some(enc) = resources.font_encodings.get(font_name) {
@@ -3149,6 +3185,18 @@ mod tests {
 
         let after = detect_watermarks(&temp.0).expect("detect after");
         assert!(after.candidates.iter().all(|c| c.id != id));
+    }
+
+    #[test]
+    fn decode_gbk_euc_h_watermark_text() {
+        let mut resources = ParsedResources::empty();
+        resources
+            .font_encoding_names
+            .insert(b"KSPF1".to_vec(), "GBK-EUC-H".to_string());
+        let (bytes, _, had_errors) = encoding_rs::GBK.encode("仅供测试使用");
+        assert!(!had_errors);
+        let decoded = decode_show_bytes(bytes.as_ref(), b"KSPF1", &resources);
+        assert_eq!(decoded, "仅供测试使用");
     }
 
     #[test]

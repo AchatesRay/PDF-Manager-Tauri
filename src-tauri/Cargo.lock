@@ -3938,6 +3938,7 @@ version = "1.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "encoding_rs",
  "futures-util",
  "image",
  "imageproc 0.24.1",

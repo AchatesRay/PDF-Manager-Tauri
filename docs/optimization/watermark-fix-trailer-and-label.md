@@ -37,7 +37,7 @@ EMC
 
 ### 修复
 1. 在 `EMC` 收尾生成 Artifact 候选时，除页面级文字外，同时收集该块内 `Do` 引用的 Form XObject 摘要里的文字（`FormSummary.text_objects`），按操作序号合并为水印文字；候选 ID、标签与删除后索引清理文本同步使用该文字。
-2. 字体解码补充 CJK UTF-16BE 编码支持：`/UniGB-UTF16-H`、`/UniGB-UCS2-H` 等编码名在 lopdf 中会解码失败（其内置列表未覆盖 `UniGB-UTF16-H`），改为在 `ParsedResources` 记录字体编码名，对这些编码按 UTF-16BE 直接解码。
+2. 字体解码补充 CJK 编码支持：`/UniGB-UTF16-H`、`/UniGB-UCS2-H` 等编码名在 lopdf 中会解码失败（其内置列表未覆盖 `UniGB-UTF16-H`），改为在 `ParsedResources` 记录字体编码名，对这些编码按 UTF-16BE 直接解码；对 `/GBK-EUC-H` 等旧式 CJK 编码使用 `encoding_rs` 解码（实测 35 份 Artifact 水印中 34 份为 `UniGB-UTF16-H`、1 份为 `GBK-EUC-H`）。
 3. 候选详情改为「水印文字（Artifact 图层）· 覆盖 x/y 页」；确实提取不到文字时才提示「未提取到文字（Artifact 图层，可能为图形水印）」。
 
 ## 三、新增：按整个 PDF 忽略
