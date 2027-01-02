@@ -29,8 +29,22 @@ pub struct WatermarkReport {
     pub pdf_id: i64,
     pub filename: String,
     pub page_count: u32,
+    /// 过滤掉已忽略候选之后的待处理水印
     pub candidates: Vec<WatermarkCandidate>,
+    /// 本次检测到但已被用户忽略的数量（不再提示）
+    pub ignored_count: u32,
     pub notes: Vec<String>,
+}
+
+/// 用户忽略的水印候选（持久化记录，后续扫描不再提示）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IgnoredWatermark {
+    pub pdf_id: i64,
+    pub candidate_id: String,
+    pub kind: String,
+    pub label: String,
+    pub filename: String,
+    pub created_at: String,
 }
 
 /// 原地删除水印的返回结果

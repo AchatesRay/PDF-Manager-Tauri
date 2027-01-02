@@ -8,12 +8,13 @@
 //!   并重建该 PDF 的 Tantivy 条目，避免继续搜索到已删除的水印文字。
 
 use crate::db::Db;
-use crate::models::watermark::{WatermarkRemovalResult, WatermarkReport};
+use crate::models::watermark::{IgnoredWatermark, WatermarkRemovalResult, WatermarkReport};
 use crate::services::search_service::{PageIndexEntry, SearchService};
 use crate::services::watermark_service::{
     detect_watermarks as detect_watermarks_in_file, remove_watermarks_in_place,
 };
 use rusqlite::params;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::Manager;
@@ -35,25 +36,51 @@ fn detect_watermarks_blocking(
     pdf_id: i64,
 ) -> Result<WatermarkReport, String> {
     let db = app_handle.state::<Db>();
-    let (storage_path, filename) = {
+    let (storage_path, filename, ignored_ids) = {
         let conn = db
             .lock()
             .map_err(|e| format!("数据库锁定失败: {}", e))?;
-        conn.query_row(
-            "SELECT storage_path, filename FROM pdfs WHERE id = ?1",
-            params![pdf_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )
-        .map_err(|e| format!("PDF 不存在或读取失败 (id={}): {}", pdf_id, e))?
+        let (storage_path, filename) = conn
+            .query_row(
+                "SELECT storage_path, filename FROM pdfs WHERE id = ?1",
+                params![pdf_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .map_err(|e| format!("PDF 不存在或读取失败 (id={}): {}", pdf_id, e))?;
+        let mut ignored_ids: HashSet<String> = HashSet::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT candidate_id FROM ignored_watermarks WHERE pdf_id = ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![pdf_id], |row| row.get::<_, String>(0)) {
+                for id in rows.flatten() {
+                    ignored_ids.insert(id);
+                }
+            }
+        }
+        (storage_path, filename, ignored_ids)
     };
 
     let path = PathBuf::from(&storage_path);
     let analysis = detect_watermarks_in_file(&path)?;
+    let mut ignored_count: u32 = 0;
+    let candidates: Vec<_> = analysis
+        .candidates
+        .into_iter()
+        .filter(|c| {
+            if ignored_ids.contains(&c.id) {
+                ignored_count += 1;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
     Ok(WatermarkReport {
         pdf_id,
         filename,
         page_count: analysis.page_count,
-        candidates: analysis.candidates,
+        candidates,
+        ignored_count,
         notes: analysis.notes,
     })
 }
@@ -302,4 +329,121 @@ fn finalize_after_removal(
     }
 
     cleared_pages
+}
+
+// ---------------------------------------------------------------------------
+// 独立窗口入口与「忽略水印」持久化
+// ---------------------------------------------------------------------------
+
+/// 打开（或聚焦）独立的水印处理窗口。
+///
+/// 主界面「水印处理」按钮调用；不再依赖应用原生菜单栏。
+/// 注意：Tauri 文档明确 Windows 上在同步命令中创建窗口会死锁，必须使用 async 命令。
+#[tauri::command]
+pub async fn open_watermark_window(app_handle: tauri::AppHandle) -> Result<(), String> {
+    if let Some(existing) = app_handle.get_webview_window("watermark") {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let window = tauri::WebviewWindowBuilder::new(
+        &app_handle,
+        "watermark",
+        tauri::WebviewUrl::App("watermark.html".into()),
+    )
+    .title("水印处理")
+    .inner_size(1200.0, 800.0)
+    .min_inner_size(900.0, 620.0)
+    .center()
+    .build()
+    .map_err(|e| format!("创建水印处理窗口失败: {}", e))?;
+    let _ = window.set_focus();
+    info!("水印处理窗口已打开");
+    Ok(())
+}
+
+/// 忽略某个水印候选：持久化到数据库，以后扫描该 PDF 时不再提示。
+#[tauri::command]
+pub fn ignore_watermark(
+    pdf_id: i64,
+    candidate_id: String,
+    kind: String,
+    label: String,
+    db: tauri::State<'_, Db>,
+) -> Result<(), String> {
+    if candidate_id.trim().is_empty() {
+        return Err("水印候选标识为空，无法忽略".to_string());
+    }
+    let conn = db
+        .lock()
+        .map_err(|e| format!("数据库锁定失败: {}", e))?;
+    conn.execute(
+        "INSERT INTO ignored_watermarks (pdf_id, candidate_id, kind, label)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(pdf_id, candidate_id) DO UPDATE SET
+             kind = excluded.kind,
+             label = excluded.label",
+        params![pdf_id, candidate_id, kind, label],
+    )
+    .map_err(|e| format!("保存忽略记录失败: {}", e))?;
+    info!(
+        "已忽略水印候选: pdf_id={}, candidate_id={}, label={}",
+        pdf_id, candidate_id, label
+    );
+    Ok(())
+}
+
+/// 取消忽略（恢复提醒）。
+#[tauri::command]
+pub fn unignore_watermark(
+    pdf_id: i64,
+    candidate_id: String,
+    db: tauri::State<'_, Db>,
+) -> Result<(), String> {
+    let conn = db
+        .lock()
+        .map_err(|e| format!("数据库锁定失败: {}", e))?;
+    conn.execute(
+        "DELETE FROM ignored_watermarks WHERE pdf_id = ?1 AND candidate_id = ?2",
+        params![pdf_id, candidate_id],
+    )
+    .map_err(|e| format!("恢复提醒失败: {}", e))?;
+    Ok(())
+}
+
+/// 列出全部已忽略的水印候选（含 PDF 文件名，供「已忽略」弹窗展示与恢复）。
+#[tauri::command]
+pub fn list_ignored_watermarks(
+    db: tauri::State<'_, Db>,
+) -> Result<Vec<IgnoredWatermark>, String> {
+    let conn = db
+        .lock()
+        .map_err(|e| format!("数据库锁定失败: {}", e))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT i.pdf_id, i.candidate_id, i.kind, i.label, COALESCE(p.filename, ''), i.created_at
+             FROM ignored_watermarks i
+             LEFT JOIN pdfs p ON p.id = i.pdf_id
+             ORDER BY i.created_at DESC, i.id DESC",
+        )
+        .map_err(|e| format!("读取已忽略水印失败: {}", e))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(IgnoredWatermark {
+                pdf_id: row.get(0)?,
+                candidate_id: row.get(1)?,
+                kind: row.get(2)?,
+                label: row.get(3)?,
+                filename: row.get(4)?,
+                created_at: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            })
+        })
+        .map_err(|e| format!("读取已忽略水印失败: {}", e))?;
+    let mut result = Vec::new();
+    for item in rows {
+        result.push(item.map_err(|e| format!("读取已忽略水印失败: {}", e))?);
+    }
+    Ok(result)
 }

@@ -91,6 +91,18 @@ CREATE TABLE IF NOT EXISTS ocr_queue (
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
+-- 已忽略的水印候选：用户点「忽略」后，以后扫描不再提示（按 PDF + 稳定候选 ID 记录）
+CREATE TABLE IF NOT EXISTS ignored_watermarks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pdf_id INTEGER NOT NULL,
+    candidate_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT '',
+    label TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(pdf_id, candidate_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ignored_watermarks_pdf ON ignored_watermarks(pdf_id);
+
 -- 文档结构树（Phase 2）：目录/书签/标题解析结果
 CREATE TABLE IF NOT EXISTS doc_nodes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

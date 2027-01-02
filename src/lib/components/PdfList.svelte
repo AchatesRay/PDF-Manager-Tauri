@@ -1,6 +1,6 @@
 <script lang="ts">
   import { pdfList, selectedPdfId, selectedFolderId, isLoading, selectedPdfPath, selectedPdfPageCount, ocrProgress, indexProgress, indexRevision, folders, ocrModelStatus, ocrQueue, searchResults, filenameSearchResults, pageHighlight, revealPdfId, showKeyPageMap, keyPageMapPdfId, showSearchResults, searchMode, searchRevision } from '../stores';
-  import { getPdfList, addPdf, deletePdf, getPdfDetail, startIndex, getOcrStatus, getOcrQueueStatus, cancelOcrTask, cancelIndexJob, movePdfs, getFolders, importPdfFolder } from '../api';
+  import { getPdfList, addPdf, deletePdf, getPdfDetail, startIndex, getOcrStatus, getOcrQueueStatus, cancelOcrTask, cancelIndexJob, movePdfs, getFolders, importPdfFolder, openWatermarkWindow } from '../api';
   import type { FolderImportProgress, IndexProgress, PdfInfo } from '../api';
   import { buildFolderIndex } from '../folderIndex';
   import { onMount, tick } from 'svelte';
@@ -17,6 +17,7 @@
   let selectedIds: number[] = [];
   let showMoveDialog = false;
   let isBatchWorking = false;
+  let openingWatermark = false;
 
   // ===== 搜索结果定位 =====
   let listElement: HTMLUListElement | null = null;
@@ -299,6 +300,18 @@
       console.error('Failed to load PDFs:', e);
     } finally {
       isLoading.set(false);
+    }
+  }
+
+  async function handleOpenWatermark() {
+    if (openingWatermark) return;
+    openingWatermark = true;
+    try {
+      await openWatermarkWindow();
+    } catch (e) {
+      await message('打开水印处理失败：' + String(e), { title: 'PDF Manager', kind: 'error' });
+    } finally {
+      openingWatermark = false;
     }
   }
 
@@ -709,6 +722,17 @@
       <!-- OCR 模型状态和重新检测按钮 -->
       <div class="model-status-area">
         <OcrModelSetup />
+        <button
+          class="watermark-entry-btn"
+          on:click={handleOpenWatermark}
+          disabled={openingWatermark}
+          title="打开水印处理：扫描并预览 PDF 水印，可确认删除或忽略"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 2.7c-3.6 4.2-6.3 7.1-6.3 10.6a6.3 6.3 0 0 0 12.6 0c0-3.5-2.7-6.4-6.3-10.6z"/>
+          </svg>
+          水印处理
+        </button>
       </div>
       <button class="add-btn" on:click={handleAddPdf}>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -909,6 +933,37 @@
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+
+  .watermark-entry-btn {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 9px;
+    background: var(--accent-soft, #eff6ff);
+    border: 1px solid #bfdbfe;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--accent, #2563eb);
+    cursor: pointer;
+    transition: all 0.15s;
+    white-space: nowrap;
+  }
+
+  .watermark-entry-btn:hover:not(:disabled) {
+    background: #dbeafe;
+    border-color: #93c5fd;
+  }
+
+  .watermark-entry-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .watermark-entry-btn svg {
+    width: 12px;
+    height: 12px;
   }
 
   .add-btn {

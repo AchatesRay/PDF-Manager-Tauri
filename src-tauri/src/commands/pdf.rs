@@ -551,6 +551,8 @@ pub fn delete_pdf(
         tx.execute("DELETE FROM pdf_pages WHERE pdf_id = ?1", params![pdf_id])?;
         // 同步清理持久化 OCR 队列（避免重启恢复出已删除的 PDF）
         tx.execute("DELETE FROM ocr_queue WHERE pdf_id = ?1", params![pdf_id])?;
+        // 同步清理已忽略水印记录，避免删 PDF 后留孤儿行或被重新导入的同 id 复用
+        tx.execute("DELETE FROM ignored_watermarks WHERE pdf_id = ?1", params![pdf_id])?;
         tx.execute("DELETE FROM pdfs WHERE id = ?1", params![pdf_id])
     })();
     match deleted {

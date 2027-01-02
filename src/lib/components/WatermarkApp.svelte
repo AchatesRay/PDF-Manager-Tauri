@@ -4,10 +4,15 @@
     detectWatermarks,
     getFolders,
     getPdfList,
+    ignoreWatermark,
+    listIgnoredWatermarks,
     removeWatermarks,
+    renderPdfPage,
+    unignoreWatermark,
   } from '../api';
   import type {
     Folder,
+    IgnoredWatermark,
     WatermarkCandidate,
     WatermarkReport,
   } from '../api';
@@ -34,6 +39,14 @@
     reason: string;
   }
 
+  interface PreviewCandidate {
+    id: string;
+    kind: string;
+    label: string;
+    detail: string;
+    pages: number[];
+  }
+
   let rows: FileRow[] = [];
   let failures: ScanFailure[] = [];
   let scannedHints = 0;
@@ -54,6 +67,27 @@
 
   let folderPathMap: Record<number, string> = {};
 
+  // ===== 已忽略水印（持久化，以后扫描不再提醒） =====
+  let ignoredList: IgnoredWatermark[] = [];
+  let ignoredOpen = false;
+  let restoringKey = '';
+  let ignoringIds: Record<string, boolean> = {};
+
+  // ===== PDF 页面预览 =====
+  let previewPdfId: number | null = null;
+  let previewPdfName = '';
+  let previewPage = 1;
+  let previewPageCount = 0;
+  let previewCandidate: PreviewCandidate | null = null;
+  let previewImage: string | null = null;
+  let previewLoading = false;
+  let previewError = '';
+  let previewSeq = 0;
+  let lightboxOpen = false;
+
+  const PREVIEW_CACHE_LIMIT = 12;
+  const previewCache = new Map<string, string>();
+
   $: totalCandidates = rows.reduce((sum, row) => sum + row.candidates.length, 0);
   $: selectedCandidateCount = rows.reduce(
     (sum, row) => sum + row.candidates.filter((c) => c.checked).length,
@@ -68,6 +102,219 @@
       return String((e as { message: unknown }).message);
     }
     return String(e);
+  }
+
+  function candidateKey(pdfId: number, candidateId: string): string {
+    return `${pdfId}:${candidateId}`;
+  }
+
+  // ===== 预览缓存与渲染 =====
+  function previewKey(pdfId: number, page: number): string {
+    return `${pdfId}:${page}`;
+  }
+
+  function readPreviewCache(key: string): string | null {
+    const hit = previewCache.get(key);
+    if (hit === undefined) return null;
+    previewCache.delete(key);
+    previewCache.set(key, hit);
+    return hit;
+  }
+
+  function writePreviewCache(key: string, data: string) {
+    previewCache.delete(key);
+    previewCache.set(key, data);
+    while (previewCache.size > PREVIEW_CACHE_LIMIT) {
+      const oldest = previewCache.keys().next().value;
+      if (oldest === undefined) break;
+      previewCache.delete(oldest);
+    }
+  }
+
+  function resetPreview() {
+    previewSeq += 1;
+    previewPdfId = null;
+    previewPdfName = '';
+    previewPage = 1;
+    previewPageCount = 0;
+    previewCandidate = null;
+    previewImage = null;
+    previewLoading = false;
+    previewError = '';
+    lightboxOpen = false;
+  }
+
+  function syncPreviewWithRows() {
+    if (previewPdfId === null) return;
+    const row = rows.find((r) => r.pdfId === previewPdfId);
+    if (!row) {
+      resetPreview();
+      return;
+    }
+    const pc = previewCandidate;
+    if (pc && !row.candidates.some((c) => c.id === pc.id)) {
+      previewCandidate = null;
+    }
+  }
+
+  async function loadPreview(pdfId: number, page: number) {
+    const seq = ++previewSeq;
+    previewPage = page;
+    previewLoading = true;
+    previewError = '';
+    const key = previewKey(pdfId, page);
+    const cached = readPreviewCache(key);
+    if (cached) {
+      previewImage = cached;
+      previewLoading = false;
+      return;
+    }
+    previewImage = null;
+    try {
+      const data = await renderPdfPage(pdfId, page, 2000, 'jpeg');
+      if (seq !== previewSeq) return;
+      writePreviewCache(key, data);
+      previewImage = data;
+    } catch (e) {
+      if (seq !== previewSeq) return;
+      previewError = '预览渲染失败：' + errText(e);
+    } finally {
+      if (seq === previewSeq) {
+        previewLoading = false;
+      }
+    }
+  }
+
+  function openPreview(row: FileRow, c: CandidateRow, page?: number) {
+    if (processing || row.processing) return;
+    const pages = c.pages && c.pages.length > 0 ? c.pages : [1];
+    previewPdfId = row.pdfId;
+    previewPdfName = row.filename;
+    previewPageCount = Math.max(1, row.pageCount);
+    previewCandidate = {
+      id: c.id,
+      kind: c.kind,
+      label: c.label,
+      detail: c.detail,
+      pages,
+    };
+    const requested = page ?? pages[0] ?? 1;
+    const target = Math.min(Math.max(1, requested), previewPageCount);
+    void loadPreview(row.pdfId, target);
+  }
+
+  function goPreviewPage(page: number) {
+    if (previewPdfId === null) return;
+    const next = Math.min(Math.max(1, page), Math.max(1, previewPageCount));
+    if (next === previewPage && previewImage) return;
+    void loadPreview(previewPdfId, next);
+  }
+
+  function prevPreviewPage() {
+    goPreviewPage(previewPage - 1);
+  }
+
+  function nextPreviewPage() {
+    goPreviewPage(previewPage + 1);
+  }
+
+  // ===== 已忽略水印 =====
+  async function loadIgnored() {
+    try {
+      ignoredList = await listIgnoredWatermarks();
+    } catch {
+      // 读取忽略列表失败不阻断扫描
+    }
+  }
+
+  function openIgnoredModal() {
+    if (processing) return;
+    void loadIgnored();
+    ignoredOpen = true;
+  }
+
+  async function ignoreCandidate(row: FileRow, c: CandidateRow) {
+    if (processing || row.processing) return;
+    const key = candidateKey(row.pdfId, c.id);
+    if (ignoringIds[key]) return;
+    ignoringIds = { ...ignoringIds, [key]: true };
+    try {
+      await ignoreWatermark(row.pdfId, c.id, c.kind, c.label);
+      rows = rows
+        .map((r) =>
+          r.pdfId === row.pdfId
+            ? { ...r, candidates: r.candidates.filter((x) => x.id !== c.id) }
+            : r
+        )
+        .filter((r) => r.candidates.length > 0);
+      if (previewPdfId === row.pdfId && previewCandidate?.id === c.id) {
+        previewCandidate = null;
+      }
+      await loadIgnored();
+      bannerKind = 'info';
+      banner = `已忽略「${c.label || kindLabel(c.kind)}」：以后扫描不再提醒，可在摘要栏「已忽略 ${ignoredList.length}」中恢复。`;
+    } catch (e) {
+      bannerKind = 'error';
+      banner = '忽略失败：' + errText(e);
+    } finally {
+      const next = { ...ignoringIds };
+      delete next[key];
+      ignoringIds = next;
+    }
+  }
+
+  async function restoreIgnored(item: IgnoredWatermark) {
+    const key = candidateKey(item.pdf_id, item.candidate_id);
+    if (restoringKey) return;
+    restoringKey = key;
+    try {
+      await unignoreWatermark(item.pdf_id, item.candidate_id);
+      ignoredList = ignoredList.filter(
+        (x) => !(x.pdf_id === item.pdf_id && x.candidate_id === item.candidate_id)
+      );
+      bannerKind = 'info';
+      banner = `已恢复「${item.label || kindLabel(item.kind)}」的提醒，重新扫描时会再次列出。`;
+      if (scanDone && !scanning) {
+        await recheckPdfAfterRestore(item.pdf_id);
+      }
+    } catch (e) {
+      bannerKind = 'error';
+      banner = '恢复失败：' + errText(e);
+    } finally {
+      restoringKey = '';
+    }
+  }
+
+  async function recheckPdfAfterRestore(pdfId: number) {
+    try {
+      const report = await detectWatermarks(pdfId);
+      if (report.candidates.length === 0) return;
+      const existing = rows.find((r) => r.pdfId === pdfId);
+      if (existing) {
+        rows = rows.map((r) =>
+          r.pdfId === pdfId
+            ? {
+                ...r,
+                candidates: report.candidates.map((c) => ({ ...c, checked: c.auto_selected })),
+                notes: report.notes ?? [],
+                pageCount: report.page_count,
+                expanded: true,
+                error: '',
+              }
+            : r
+        );
+        return;
+      }
+      const pdfs = await getPdfList();
+      const pdf = pdfs.find((p) => p.id === pdfId);
+      if (!pdf) return;
+      rows = [
+        ...rows,
+        reportToRow(report, pdf.id, pdf.filename, folderPathFor(pdf.folder_id)),
+      ];
+    } catch {
+      // 重新检测失败不阻断恢复操作，用户可点重新扫描
+    }
   }
 
   function buildFolderPaths(folders: Folder[]) {
@@ -150,6 +397,7 @@
     const run = scanRun;
     scanning = true;
     scanDone = false;
+    resetPreview();
     rows = [];
     failures = [];
     scannedHints = 0;
@@ -182,7 +430,7 @@
               ...rows,
               reportToRow(report, pdf.id, pdf.filename, folderPathFor(pdf.folder_id)),
             ];
-          } else if (report.notes.some((n) => n.includes('大幅页面图像'))) {
+          } else if (report.ignored_count === 0 && report.notes.some((n) => n.includes('大幅页面图像'))) {
             scannedHints += 1;
           }
         } catch (e) {
@@ -305,6 +553,7 @@
           : r
       );
     }
+    syncPreviewWithRows();
   }
 
   function openConfirm() {
@@ -409,6 +658,7 @@
       `处理完成：成功 ${okFiles} 个文件，失败 ${failFiles} 个；共删除 ${removedOccurrences} 处水印` +
       (warningCount > 0 ? `，产生 ${warningCount} 条警告` : '') +
       '。';
+    syncPreviewWithRows();
   }
 
   async function closeWindow() {
@@ -425,12 +675,22 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && confirmOpen) {
+    if (e.key !== 'Escape') return;
+    if (lightboxOpen) {
+      lightboxOpen = false;
+      return;
+    }
+    if (confirmOpen) {
       closeConfirm();
+      return;
+    }
+    if (ignoredOpen && !restoringKey) {
+      ignoredOpen = false;
     }
   }
 
   onMount(() => {
+    void loadIgnored();
     void scanAll();
   });
 
@@ -447,7 +707,7 @@
       <div class="logo" aria-hidden="true">水</div>
       <div>
         <h1>水印处理</h1>
-        <p>自动扫描文档库中的 PDF，仅显示检测到水印的文件；确认后直接修改原文件，不保留副本。</p>
+        <p>自动扫描文档库中的 PDF，仅显示检测到水印的文件；可先预览确认水印内容，再选择删除或忽略（忽略后不再提醒）。</p>
       </div>
     </div>
     <div class="header-actions">
@@ -488,6 +748,11 @@
       <span class="chip strong">带水印 PDF <b>{rows.length}</b></span>
       <span class="chip">候选水印 <b>{totalCandidates}</b></span>
       <span class="chip">已选 <b>{selectedCandidateCount}</b></span>
+      {#if ignoredList.length > 0}
+        <button class="chip link" on:click={openIgnoredModal} disabled={processing} title="查看并恢复已忽略的水印">
+          已忽略 <b>{ignoredList.length}</b>
+        </button>
+      {/if}
       {#if failures.length > 0}
         <button class="chip link" on:click={() => (showFailures = !showFailures)}>
           无法检测 <b>{failures.length}</b> {showFailures ? '▴' : '▾'}
@@ -515,6 +780,7 @@
     </section>
   {/if}
 
+  <div class="wm-body">
   <main class="wm-list">
     {#if scanning && rows.length === 0}
       <div class="empty-card">
@@ -571,6 +837,12 @@
             {#if row.processing}<span class="mini-spinner"></span>{/if}
             <button
               class="btn tiny"
+              on:click={() => row.candidates.length > 0 && openPreview(row, row.candidates[0])}
+              disabled={processing || row.processing || row.candidates.length === 0}
+              title="预览首个候选水印所在页面"
+            >预览</button>
+            <button
+              class="btn tiny"
               on:click={() => rescanRow(row)}
               disabled={scanning || processing || row.processing}
             >重新识别</button>
@@ -587,14 +859,30 @@
         {#if row.expanded && row.candidates.length > 0}
           <div class="candidate-list">
             {#each row.candidates as c (c.id)}
-              <label class="candidate-row" class:disabled={processing || row.processing}>
+              <div
+                class="candidate-row"
+                class:disabled={processing || row.processing}
+                class:active={previewPdfId === row.pdfId && previewCandidate?.id === c.id}
+              >
                 <input
                   type="checkbox"
                   checked={c.checked}
                   disabled={processing || row.processing}
                   on:change={() => toggleCandidate(row.pdfId, c.id)}
                 />
-                <div class="candidate-body">
+                <div
+                  class="candidate-body"
+                  role="button"
+                  tabindex="0"
+                  title="点击预览该水印所在页面"
+                  on:click={() => openPreview(row, c)}
+                  on:keydown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      openPreview(row, c);
+                    }
+                  }}
+                >
                   <div class="candidate-top">
                     <span class="kind-badge">{kindLabel(c.kind)}</span>
                     <span class="candidate-label" title={c.label}>{c.label || '未命名水印'}</span>
@@ -603,7 +891,21 @@
                   <div class="candidate-detail">{c.detail}</div>
                   <div class="candidate-pages">{pagesSummary(c.pages)} · 共 {c.occurrences} 处</div>
                 </div>
-              </label>
+                <div class="candidate-actions">
+                  <button
+                    class="btn tiny"
+                    on:click|stopPropagation={() => openPreview(row, c)}
+                    disabled={processing || row.processing}
+                    title="预览水印所在页面"
+                  >预览</button>
+                  <button
+                    class="btn tiny ghost"
+                    on:click|stopPropagation={() => ignoreCandidate(row, c)}
+                    disabled={processing || row.processing || !!ignoringIds[candidateKey(row.pdfId, c.id)]}
+                    title="忽略后，以后扫描不再提醒该水印（可在已忽略中恢复）"
+                  >{ignoringIds[candidateKey(row.pdfId, c.id)] ? '忽略中…' : '忽略'}</button>
+                </div>
+              </div>
             {/each}
           </div>
         {/if}
@@ -618,6 +920,64 @@
       </article>
     {/each}
   </main>
+
+  <aside class="preview-pane" aria-label="PDF 页面预览">
+    <div class="preview-head">
+      <div class="preview-title" title={previewPdfName}>{previewPdfName || 'PDF 预览'}</div>
+      {#if previewCandidate}
+        <div class="preview-cand">
+          <span class="kind-badge">{kindLabel(previewCandidate.kind)}</span>
+          <span class="preview-cand-label" title={previewCandidate.label}>{previewCandidate.label || '未命名水印'}</span>
+        </div>
+        {#if previewCandidate.detail}
+          <div class="preview-cand-detail">{previewCandidate.detail}</div>
+        {/if}
+      {/if}
+    </div>
+
+    {#if previewPdfId === null}
+      <div class="preview-empty">
+        <div class="preview-empty-icon">◫</div>
+        <p>点击候选水印或「预览」按钮，在这里查看水印所在页面，确认内容后再删除或忽略。</p>
+      </div>
+    {:else}
+      <div class="preview-toolbar">
+        <button class="pager-btn" on:click={prevPreviewPage} disabled={previewLoading || previewPage <= 1} title="上一页">‹</button>
+        <span class="preview-page-num">第 <b>{previewPage}</b> / {previewPageCount} 页</span>
+        <button class="pager-btn" on:click={nextPreviewPage} disabled={previewLoading || previewPage >= previewPageCount} title="下一页">›</button>
+        <span class="preview-hint">点击图片放大</span>
+      </div>
+      {#if previewCandidate && previewCandidate.pages.length > 0}
+        <div class="preview-jump">
+          <span>水印页：</span>
+          {#each previewCandidate.pages.slice(0, 10) as p}
+            <button class="page-pill" class:active={p === previewPage} on:click={() => goPreviewPage(p)}>{p}</button>
+          {/each}
+          {#if previewCandidate.pages.length > 10}
+            <span class="page-more">等 {previewCandidate.pages.length} 页</span>
+          {/if}
+        </div>
+      {/if}
+      <div class="preview-stage">
+        {#if previewLoading}
+          <div class="preview-loading">
+            <span class="spinner"></span>
+            <span>正在渲染页面…</span>
+          </div>
+        {:else if previewError}
+          <div class="preview-error">⚠ {previewError}</div>
+        {:else if previewImage}
+          <img
+            class="preview-image"
+            src={previewImage}
+            alt={`第 ${previewPage} 页预览`}
+            on:click={() => (lightboxOpen = true)}
+          />
+        {/if}
+      </div>
+    {/if}
+  </aside>
+  </div>
 
   <footer class="wm-footer">
     <div class="footer-info">
@@ -665,6 +1025,59 @@
           <button class="btn danger" on:click={confirmRemove}>确认处理</button>
         </div>
       </div>
+    </div>
+  {/if}
+
+  {#if ignoredOpen}
+    <div
+      class="modal-backdrop"
+      role="presentation"
+      on:click|self={() => { if (!restoringKey) ignoredOpen = false; }}
+    >
+      <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="ignored-title">
+        <h2 id="ignored-title">已忽略的水印</h2>
+        <p class="modal-lead">
+          以下水印已设为不再提醒。点击「恢复提醒」后，下次扫描该 PDF 时会再次列出。
+        </p>
+        <div class="ignored-list">
+          {#if ignoredList.length === 0}
+            <div class="ignored-empty">暂无已忽略的水印。</div>
+          {:else}
+            {#each ignoredList as item (item.pdf_id + ':' + item.candidate_id)}
+              <div class="ignored-row">
+                <div class="ignored-main">
+                  <div class="ignored-file" title={item.filename}>{item.filename || `PDF #${item.pdf_id}`}</div>
+                  <div class="ignored-cand">
+                    <span class="kind-badge">{kindLabel(item.kind)}</span>
+                    <span class="ignored-label" title={item.label}>{item.label || '未命名水印'}</span>
+                  </div>
+                </div>
+                <button
+                  class="btn tiny"
+                  on:click={() => restoreIgnored(item)}
+                  disabled={!!restoringKey}
+                >{restoringKey === candidateKey(item.pdf_id, item.candidate_id) ? '恢复中…' : '恢复提醒'}</button>
+              </div>
+            {/each}
+          {/if}
+        </div>
+        <div class="modal-actions">
+          <button class="btn ghost" on:click={() => (ignoredOpen = false)} disabled={!!restoringKey}>关闭</button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if lightboxOpen && previewImage}
+    <div
+      class="lightbox"
+      role="dialog"
+      aria-modal="true"
+      aria-label="页面大图预览"
+      on:click={() => (lightboxOpen = false)}
+    >
+      <img src={previewImage} alt={`第 ${previewPage} 页大图`} on:click|stopPropagation />
+      <button class="lightbox-close" on:click|stopPropagation={() => (lightboxOpen = false)} title="关闭">✕</button>
     </div>
   {/if}
 </div>
@@ -991,11 +1404,228 @@
     white-space: nowrap;
   }
 
+  .wm-body {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+
   .wm-list {
     flex: 1;
+    min-width: 0;
     overflow-y: auto;
     padding: 4px 20px 18px;
     min-height: 0;
+  }
+
+  /* ===== PDF 预览面板 ===== */
+  .preview-pane {
+    width: 44%;
+    max-width: 560px;
+    min-width: 340px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: #fff;
+    border-left: 1px solid #e4e9f0;
+  }
+
+  .preview-head {
+    padding: 12px 16px 9px;
+    border-bottom: 1px solid #eef2f7;
+    flex-shrink: 0;
+  }
+
+  .preview-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: #111827;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .preview-cand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 6px;
+    min-width: 0;
+  }
+
+  .preview-cand-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: #1f2937;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .preview-cand-detail {
+    margin-top: 3px;
+    font-size: 12px;
+    color: #6b7280;
+    line-height: 1.5;
+    word-break: break-word;
+    max-height: 54px;
+    overflow-y: auto;
+  }
+
+  .preview-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 16px;
+    border-bottom: 1px solid #eef2f7;
+    flex-shrink: 0;
+    font-size: 12.5px;
+    color: #4b5563;
+  }
+
+  .pager-btn {
+    width: 26px;
+    height: 24px;
+    border: 1px solid #d6dde8;
+    background: #fff;
+    border-radius: 6px;
+    color: #374151;
+    cursor: pointer;
+    font-size: 15px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    font-family: inherit;
+  }
+
+  .pager-btn:hover:not(:disabled) {
+    background: #eef3fb;
+    border-color: #b8c6db;
+  }
+
+  .pager-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .preview-page-num b {
+    color: #1d4ed8;
+  }
+
+  .preview-hint {
+    margin-left: auto;
+    font-size: 11.5px;
+    color: #9ca3af;
+    white-space: nowrap;
+  }
+
+  .preview-jump {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding: 7px 16px;
+    border-bottom: 1px solid #eef2f7;
+    font-size: 12px;
+    color: #6b7280;
+    flex-shrink: 0;
+    max-height: 66px;
+    overflow-y: auto;
+  }
+
+  .page-pill {
+    min-width: 24px;
+    height: 22px;
+    padding: 0 6px;
+    border: 1px solid #d6dde8;
+    background: #fff;
+    border-radius: 999px;
+    font-size: 11.5px;
+    color: #374151;
+    cursor: pointer;
+    font-family: inherit;
+  }
+
+  .page-pill:hover {
+    border-color: #93c5fd;
+  }
+
+  .page-pill.active {
+    background: #2563eb;
+    border-color: #2563eb;
+    color: #fff;
+  }
+
+  .page-more {
+    color: #9ca3af;
+    font-size: 11.5px;
+  }
+
+  .preview-stage {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    background: #eef1f5;
+    padding: 12px;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+  }
+
+  .preview-image {
+    max-width: 100%;
+    height: auto;
+    display: block;
+    background: #fff;
+    box-shadow: 0 2px 12px rgba(15, 23, 42, 0.14);
+    border-radius: 3px;
+    cursor: zoom-in;
+  }
+
+  .preview-loading,
+  .preview-error {
+    margin: auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    color: #6b7280;
+    font-size: 12.5px;
+    padding: 24px 12px;
+    text-align: center;
+  }
+
+  .preview-error {
+    color: #b91c1c;
+  }
+
+  .preview-empty {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 28px 26px;
+    text-align: center;
+    color: #6b7280;
+    font-size: 13px;
+    line-height: 1.7;
+  }
+
+  .preview-empty-icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    background: #eef4ff;
+    color: #2563eb;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 22px;
+    margin-bottom: 10px;
   }
 
   .empty-card {
@@ -1186,12 +1816,17 @@
     gap: 10px;
     padding: 9px 8px;
     border-radius: 8px;
-    cursor: pointer;
+    cursor: default;
     transition: background 0.12s;
   }
 
   .candidate-row:hover {
     background: #eef3fb;
+  }
+
+  .candidate-row.active {
+    background: #e6efff;
+    box-shadow: inset 2px 0 0 #2563eb;
   }
 
   .candidate-row.disabled {
@@ -1201,6 +1836,27 @@
   .candidate-body {
     flex: 1;
     min-width: 0;
+    cursor: pointer;
+    border-radius: 6px;
+    outline: none;
+  }
+
+  .candidate-body:hover .candidate-label,
+  .candidate-body:focus-visible .candidate-label {
+    color: #1d4ed8;
+  }
+
+  .candidate-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    padding-top: 1px;
+  }
+
+  .btn.tiny.ghost {
+    background: transparent;
+    color: #4b5563;
   }
 
   .candidate-top {
@@ -1409,6 +2065,124 @@
     display: flex;
     justify-content: flex-end;
     gap: 8px;
+  }
+
+  .modal.modal-wide {
+    max-width: 620px;
+  }
+
+  .ignored-list {
+    max-height: 300px;
+    overflow-y: auto;
+    border: 1px solid #e5eaf2;
+    border-radius: 9px;
+    padding: 4px 10px;
+    margin-bottom: 14px;
+    background: #fafbfd;
+  }
+
+  .ignored-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 0;
+    border-bottom: 1px solid #eef2f7;
+  }
+
+  .ignored-row:last-child {
+    border-bottom: none;
+  }
+
+  .ignored-main {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .ignored-file {
+    font-size: 13px;
+    color: #1f2937;
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ignored-cand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 3px;
+    min-width: 0;
+  }
+
+  .ignored-label {
+    font-size: 12.5px;
+    color: #4b5563;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ignored-empty {
+    padding: 18px 8px;
+    text-align: center;
+    color: #6b7280;
+    font-size: 13px;
+  }
+
+  .lightbox {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    background: rgba(15, 23, 42, 0.82);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 28px;
+    cursor: zoom-out;
+  }
+
+  .lightbox img {
+    max-width: 96vw;
+    max-height: 94vh;
+    object-fit: contain;
+    background: #fff;
+    box-shadow: 0 12px 48px rgba(0, 0, 0, 0.5);
+    border-radius: 4px;
+    cursor: default;
+  }
+
+  .lightbox-close {
+    position: fixed;
+    top: 16px;
+    right: 20px;
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: none;
+    background: rgba(255, 255, 255, 0.16);
+    color: #fff;
+    font-size: 16px;
+    cursor: pointer;
+  }
+
+  .lightbox-close:hover {
+    background: rgba(255, 255, 255, 0.28);
+  }
+
+  @media (max-width: 920px) {
+    .wm-body {
+      flex-direction: column;
+    }
+    .preview-pane {
+      width: 100%;
+      max-width: none;
+      min-width: 0;
+      height: 46vh;
+      border-left: none;
+      border-top: 1px solid #e4e9f0;
+    }
   }
 
   @media (max-width: 720px) {

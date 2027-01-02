@@ -492,7 +492,17 @@ export interface WatermarkReport {
   filename: string;
   page_count: number;
   candidates: WatermarkCandidate[];
+  ignored_count: number;
   notes: string[];
+}
+
+export interface IgnoredWatermark {
+  pdf_id: number;
+  candidate_id: string;
+  kind: string;
+  label: string;
+  filename: string;
+  created_at: string;
 }
 
 export interface WatermarkRemovalResult {
@@ -504,6 +514,10 @@ export interface WatermarkRemovalResult {
   warnings: string[];
 }
 
+export async function openWatermarkWindow(): Promise<void> {
+  return invoke('open_watermark_window');
+}
+
 export async function detectWatermarks(pdfId: number): Promise<WatermarkReport> {
   return invoke('detect_watermarks', { pdfId });
 }
@@ -513,4 +527,21 @@ export async function removeWatermarks(
   candidateIds: string[]
 ): Promise<WatermarkRemovalResult> {
   return invoke('remove_watermarks', { pdfId, candidateIds });
+}
+
+export async function ignoreWatermark(
+  pdfId: number,
+  candidateId: string,
+  kind: string,
+  label: string
+): Promise<void> {
+  return invoke('ignore_watermark', { pdfId, candidateId, kind, label });
+}
+
+export async function unignoreWatermark(pdfId: number, candidateId: string): Promise<void> {
+  return invoke('unignore_watermark', { pdfId, candidateId });
+}
+
+export async function listIgnoredWatermarks(): Promise<IgnoredWatermark[]> {
+  return invoke('list_ignored_watermarks');
 }
